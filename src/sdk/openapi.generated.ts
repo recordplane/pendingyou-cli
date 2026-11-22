@@ -628,6 +628,7 @@ export type Presentation = {
   ask?: AskFace
   sources?: EmailFace[]
   talk?: CardTalk
+  helper?: HelperBox
   seen?: {
     upTo: string
   }
@@ -896,6 +897,39 @@ export type CardTalk = {
       label: Line
     }
   }[]
+  waiting?: Line
+  checkIn?: {
+    line: Line
+  }
+}
+
+export type HelperBox = {
+  tag: Line
+  reply?: {
+    line: Line
+    runs?: Run[]
+  }
+  needs?: {
+    label: Line
+    words: {
+      line: Line
+      runs?: Run[]
+    }
+  }
+  said?: {
+    label: Line
+    words: {
+      line: Line
+      runs?: Run[]
+    }
+  }
+  hadSaid?: {
+    label: Line
+    words: {
+      line: Line
+      runs?: Run[]
+    }
+  }
 }
 
 export type NewReplyRow = {
