@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.45.3 (2026-11-22)
+
+- **A new Claude Code session says it's running by its name as soon as it gives one.** A session tells Pending You
+  it's open as it starts, before it has said its name, so Pending You couldn't tell which agent it was until the wake
+  mod's next report, up to 5 minutes later. For an agent whose last session had ended, a card could read “isn’t running
+  now” meanwhile. Now the wake mod reports again, by name, the moment the session first gives its name (or a new one).
+- The Pending You plugin carries the same mod: guide 2.65.0.
+
 ## 0.45.2 (2026-11-19)
 
 - **A Claude Code session that goes on under a new id keeps its cards across a reload.** One session kept running
