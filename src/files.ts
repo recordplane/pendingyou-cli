@@ -6,11 +6,19 @@ import { dirname, join } from 'node:path'
 import { PlainError } from './errors.ts'
 import type { Io } from './io.ts'
 
-/** ~/.config/pendingyou (or $XDG_CONFIG_HOME/pendingyou, or $PENDINGYOU_CONFIG_DIR). */
-export function configDir(io: Pick<Io, 'env' | 'home'>): string {
+/**
+ * ~/.config/pendingyou (or $XDG_CONFIG_HOME/pendingyou, or $PENDINGYOU_CONFIG_DIR). On Windows too, as
+ * %USERPROFILE%\.config\pendingyou: where Claude Code's Windows setup has kept its sign-in since 0.10.0, so a computer
+ * has one folder whichever agents it runs (windows.ts). `pathJoin`: the path module's join for that computer (windows.ts
+ * passes path.win32's, so a test on Linux builds a Windows path); this one's own by default.
+ */
+export function configDir(
+  io: Pick<Io, 'env' | 'home'>,
+  pathJoin: (...parts: string[]) => string = join,
+): string {
   if (io.env.PENDINGYOU_CONFIG_DIR) return io.env.PENDINGYOU_CONFIG_DIR
-  const base = io.env.XDG_CONFIG_HOME || join(io.home, '.config')
-  return join(base, 'pendingyou')
+  const base = io.env.XDG_CONFIG_HOME || pathJoin(io.home, '.config')
+  return pathJoin(base, 'pendingyou')
 }
 
 /**

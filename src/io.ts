@@ -106,6 +106,11 @@ export interface RunOptions {
   env?: Record<string, string>
   stdin?: string
   cwd?: string
+  /**
+   * Windows only: the arguments go on the command line exactly as given, with no quoting added (cmd /C reads its own
+   * quotes, not a C program's: windows.ts's checkWindowsHelper). Ignored elsewhere.
+   */
+  verbatim?: boolean
 }
 
 export function runProgram(
@@ -125,6 +130,7 @@ export function runProgram(
         // Exactly that environment, nothing of this process's.
         ...(options.env ? { env: options.env as NodeJS.ProcessEnv } : {}),
         ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.verbatim ? { windowsVerbatimArguments: true } : {}),
       })
     } catch {
       resolve({ code: 127, stdout, stderr })

@@ -16,9 +16,10 @@
 // stableModDir), a folder that stays put across versions, one whole file at a time.
 import { randomBytes } from 'node:crypto'
 import { cp, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path'
 import { configDir, readJson, readText, writeWhole } from './files.ts'
 import type { Io } from './io.ts'
+import { pathExts, windowsPathDirs } from './platform.ts'
 import { VERSION } from './version.ts'
 
 /** Where the private copies live: ~/.config/pendingyou/cli. */
@@ -63,6 +64,26 @@ export async function hookNode(io: Pick<Io, 'env' | 'execPath'>): Promise<string
       const candidate = join(dir, 'node')
       if ((await realpath(candidate).catch(() => null)) === running) return candidate
     }
+  return io.execPath
+}
+
+/**
+ * hookNode for Windows (not used by init yet: windows.ts): PATH split on `;` (quotes off, only full paths), each folder's
+ * `node` with each of PATHEXT's extensions (node.exe, as Windows would find it), the first that leads to the running
+ * one, compared as Windows does, without case. `resolve`: realpath (a test's own, for Windows paths).
+ */
+export async function windowsHookNode(
+  io: Pick<Io, 'env' | 'execPath'>,
+  resolve: (path: string) => Promise<string> = realpath,
+): Promise<string> {
+  const running = await resolve(io.execPath).catch(() => null)
+  if (running)
+    for (const dir of windowsPathDirs(io.env))
+      for (const ext of pathExts(io.env)) {
+        const candidate = win32.join(dir, `node${ext}`)
+        const found = await resolve(candidate).catch(() => null)
+        if (found !== null && found.toLowerCase() === running.toLowerCase()) return candidate
+      }
   return io.execPath
 }
 

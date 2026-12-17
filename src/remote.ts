@@ -153,9 +153,10 @@ export function helperCommand(
   return `${shWord(helperPath(io))}${app === DEFAULT_APP ? '' : ` --app ${app}`}${origin === DEFAULT_ORIGIN ? '' : ` --origin ${shWord(origin)}`}`
 }
 
-/** Whether a headersHelper command runs our script, from any folder. */
+/** Whether a headersHelper command runs our script, from any folder (its .cmd twin on Windows too: windows.ts). */
 export const isOurHelper = (command: unknown) =>
-  typeof command === 'string' && new RegExp(`(^|[\\\\/'"\\s])${HELPER}(['"]?)(\\s|$)`).test(command)
+  typeof command === 'string' &&
+  new RegExp(`(^|[\\\\/'"\\s])${HELPER}(\\.[Cc][Mm][Dd])?(['"]?)(\\s|$)`).test(command)
 
 /**
  * Where Node usually is when it's on no PATH an app passes on: Homebrew's (Apple silicon, then Intel and most
