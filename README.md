@@ -106,8 +106,9 @@ the one the ChatGPT app brings, by its full path) and says to type `/hooks` ther
 then waits (every 3 seconds, for up to 10 minutes; Ctrl-C stops it) until Codex trusts them, and says whether Codex is
 ready. It never trusts them for you. `status` says which are trusted. Upgrading from 0.14.0 adds three hooks, and
 from 0.41.0 or earlier one more (0.42.0: whoami, list_pending and get_request, so a question you hand a thread that only
-said its name wakes it), which Codex skips until you trust them once; `init` says so, and the ones you trusted stay
-trusted. A `pendingyou` server or
+said its name wakes it), and from 0.45.3 or earlier two more (0.46.0: a card when Codex asks you through its own
+question box, `request_user_input`, which goes once you answer it there), which Codex skips until you trust them once;
+`init` says so, and the ones you trusted stay trusted. A `pendingyou` server or
 hooks Codex's `/import` copied from Claude Code (without its sign-in) are replaced.
 
 **The Codex app** (on a Mac, in the ChatGPT app) shares all of this with Codex CLI: the same `~/.codex`, server, hooks

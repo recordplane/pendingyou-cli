@@ -1382,7 +1382,7 @@ const appOf = (state: SessionState): PromptApp => (state.app === 'codex' ? 'code
  * The name the session goes by with Pending You: Claude Code's from its transcript, a Codex thread's from what its
  * hooks remember (codex-threads.json); else the app's own.
  */
-async function nameOf(io: Io, state: SessionState): Promise<string> {
+export async function nameOf(io: Io, state: SessionState): Promise<string> {
   const app = appOf(state)
   if (app === 'claude-code') return (await sessionName(state.transcript)) ?? DEFAULT_NAME
   const names = await threadNames(io, app, state.session).catch(() => [])
@@ -1391,7 +1391,7 @@ async function nameOf(io: Io, state: SessionState): Promise<string> {
 }
 
 /** The area the session's cards go in: match_area's pick, or one made for the work when nothing fits (the guide). */
-async function areaFor(io: Io, client: McpClient, state: SessionState, name: string) {
+export async function areaFor(io: Io, client: McpClient, state: SessionState, name: string) {
   const app = appOf(state)
   const remote = await gitRemote(io, state.cwd)
   const match = await client.call('match_area', {

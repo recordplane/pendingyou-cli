@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.46.0 (2026-12-17)
+
+- **A card when Codex asks you through its own question box.** Codex can ask with a built-in tool of its own
+  (`request_user_input`, and `request_user_input_async` in newer versions) instead of in its reply. Unless the model
+  also posted a card, the question never reached Pending You: the Stop check can't see a question asked that way. Now
+  two new Codex hooks handle it. Before the question shows, one puts it on a card (its options as the card's options;
+  several questions on one card, up to four, and the summary says how many more, or secret ones, are only in Codex),
+  asked in Codex too, under the thread's name, in the area its other cards go in. It posts nothing when the turn's own
+  card already asks the same question, or when Codex will refuse the call. Once you answer in Codex, the card is
+  withdrawn (and the model's own card for that question from the same turn); a card you already answered in Pending You
+  is never withdrawn, so your answer still reaches the thread, even one still in its undo time: a card is withdrawn
+  about 25 seconds after you answer in Codex, once it's sure you didn't answer it here. A question Codex stops asking
+  without an answer (Esc, or refused) has its card taken down when the turn ends; one Codex resolves by itself with no
+  answer keeps its card, which then says Codex stopped waiting, for you to answer there. Needs this computer's own sign-in for Codex (`init`'s default) and Codex 0.152 or later.
+- **Trust the two new hooks once.** Codex skips a hook you haven't trusted: run `npx pendingyou@latest init`, then
+  type `/hooks` in Codex and trust Pending You's. `status` has a line for them ("Questions: a card when Codex asks
+  through its own question box"). Not on Windows yet.
+
 ## 0.45.3 (2026-11-22)
 
 - **A new Claude Code session says it's running by its name as soon as it gives one.** A session tells Pending You

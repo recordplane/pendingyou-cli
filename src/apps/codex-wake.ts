@@ -109,7 +109,7 @@ import {
   takeHeard,
   type Waiting,
 } from './codex-midturn.ts'
-import { APP_IDS, type AppId } from './ids.ts'
+import { APP_IDS, APP_NAMES, type AppId } from './ids.ts'
 
 type Json = Record<string, unknown>
 
@@ -176,8 +176,26 @@ interface ThreadState {
    */
   turns: Record<
     string,
-    { at: number; cards: string[]; nudged?: boolean; delegated?: boolean; asked?: boolean }
+    {
+      at: number
+      cards: string[]
+      nudged?: boolean
+      delegated?: boolean
+      asked?: boolean
+      /**
+       * Each card the turn posted (0.46.0: post_request only, never an answer or a reply): its id, the name it was
+       * asked under, and its title and its questions' titles. Codex's question hook matches a question to these.
+       */
+      posts?: TurnPost[]
+    }
   >
+}
+
+/** A card a turn posted (0.46.0): its id, its name, and what it asks (its title and its questions' titles). */
+export interface TurnPost {
+  requestId?: string
+  name?: string
+  titles: string[]
 }
 
 /** How long a turn's record, and a thread untouched, are kept. */
@@ -419,6 +437,20 @@ export async function posted(io: Io, options: { origin: string; app: AppId }): P
       if (turn && call !== 'cancel_request') {
         const record = state.turns[turn] ?? { at: now, cards: [] }
         record.cards = [...record.cards, wordsIn(args)].slice(-10)
+        // What the turn asked on a card of its own (0.46.0), for Codex's question hook.
+        if (call === 'post_request') {
+          const name = nameOf(args)
+          const titles = [
+            text(args.title, 400),
+            ...(Array.isArray(args.questions) ? args.questions : []).map((question) =>
+              isObject(question) ? text(question.title, 400) : undefined,
+            ),
+          ].filter((title): title is string => title !== undefined)
+          record.posts = [
+            ...(Array.isArray(record.posts) ? record.posts : []),
+            { ...(requestId ? { requestId } : {}), ...(name ? { name } : {}), titles },
+          ].slice(-10)
+        }
         record.at = now
         state.turns[turn] = record
       }
@@ -820,7 +852,13 @@ export async function turnRecord(
   io: Pick<Io, 'env' | 'home'>,
   turn: string,
   app: AppId = 'codex',
-): Promise<{ cards: string[]; nudged: boolean; delegated: boolean; asked: boolean } | null> {
+): Promise<{
+  cards: string[]
+  nudged: boolean
+  delegated: boolean
+  asked: boolean
+  posts: TurnPost[]
+} | null> {
   const record = (await load(io, app)).turns[turn]
   return record
     ? {
@@ -828,8 +866,79 @@ export async function turnRecord(
         nudged: record.nudged === true,
         delegated: record.delegated === true,
         asked: record.asked === true,
+        posts: Array.isArray(record.posts)
+          ? record.posts.filter((post) => isObject(post) && Array.isArray(post.titles))
+          : [],
       }
     : null
+}
+
+/**
+ * Codex's question hook (0.46.0, codex-question.ts) puts a question in front of the person: the turn posted a card (the
+ * Stop check's), with the question's words, at once, before the card itself goes up.
+ */
+export async function noteTurnCard(
+  io: Pick<Io, 'env' | 'home' | 'now' | 'sleep'>,
+  turn: string,
+  words: string,
+  app: AppId = 'codex',
+): Promise<void> {
+  const now = io.now()
+  await change(io, app, (state) => {
+    const record = state.turns[turn] ?? { at: now, cards: [] }
+    record.cards = [...record.cards, words.slice(0, CARD_WORDS)].slice(-10)
+    record.at = now
+    state.turns[turn] = record
+  })
+}
+
+/**
+ * A card Codex's question hook posted for a thread (0.46.0): the thread waits on it as on one it posted itself, so an
+ * answer in Pending You wakes it (its listener, started here) and Herdr's badges show it. Never throws.
+ */
+export async function rememberCard(
+  io: Io,
+  origin: string,
+  thread: string,
+  requestId: string,
+  card: { name: string; title: string; blocking: boolean; cwd: string },
+): Promise<void> {
+  try {
+    if (!THREAD.test(thread) || !REQUEST_ID.test(requestId)) return
+    const now = io.now()
+    await change(io, 'codex', (state) => {
+      const waiting = withName(
+        state.threads[thread] ?? { origin, cards: {}, at: now },
+        card.name === APP_NAMES.codex ? undefined : card.name,
+      )
+      waiting.cards[requestId] = {
+        name: card.name,
+        title: card.title.slice(0, 400),
+        at: now,
+        urgency: 'now',
+        ...(card.blocking ? { blocking: true } : {}),
+        askedFirst: true,
+      }
+      waiting.cwd = card.cwd
+      waiting.origin = origin
+      waiting.at = now
+      state.threads[thread] = waiting
+    })
+    await keepListening(io, origin, thread)
+  } catch {}
+}
+
+/** A card the thread waited on that was settled where it was asked (0.46.0): it waits on it no more. Never throws. */
+export async function forgetCard(
+  io: Pick<Io, 'env' | 'home' | 'now' | 'sleep'>,
+  thread: string,
+  requestId: string,
+): Promise<void> {
+  try {
+    await change(io, 'codex', (state) => {
+      delete state.threads[thread]?.cards[requestId]
+    })
+  } catch {}
 }
 
 /** Remembers that the Stop check asked this turn to go on: at most once a turn. */

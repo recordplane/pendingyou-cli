@@ -30,6 +30,11 @@
 //   Codex CLI the ChatGPT app brings). When init or status finds our hooks installed and not trusted, it prints the
 //   command that opens a Codex here (codex on PATH, else the app's: codex-app.ts) and "type /hooks", then waits for the
 //   person. It never writes trust, nor gets around it.
+// - Since 0.46.0 two more, with this computer's own connection only, last in their lists: a PreToolUse hook (question)
+//   and a PostToolUse hook (question-done) matched to Codex's own question tools, `^request_user_input(_async)?$`, so a
+//   question Codex asks in its own question box goes on a card, and the card goes once it's answered there
+//   (codex-question.ts, with what Codex 0.178.0's source says). New hooks, trusted once in /hooks like the others;
+//   status has a "Questions" line for them.
 // - It's woken by `codex queue` (0.149; it starts a turn on an idle thread when Codex's shared background server runs,
 //   which it does by itself from 0.157): codex-wake.ts.
 // - Codex's /import can copy Claude Code's Pending You server (without its headersHelper, so it never signs in) and its
@@ -78,6 +83,7 @@ import {
   withTable,
 } from '../toml.ts'
 import { type CodexProgram, findCodex } from './codex-app.ts'
+import { CODEX_QUESTION_MIN, QUESTION_TOOLS, removeQuestionFiles } from './codex-question.ts'
 import { APP_NAMES } from './ids.ts'
 import { switches } from './switch.ts'
 import type {
@@ -185,6 +191,16 @@ export const CODEX_NAMED_HOOKS: readonly HookSpec[] = [
  * list so every hook before it keeps its trust.
  */
 export const CODEX_HEARD_HOOKS: readonly HookSpec[] = [{ event: 'PostToolUse', sub: 'heard' }]
+/**
+ * Codex's own question box on a card (0.46.0, codex-question.ts): before the question shows (PreToolUse), its card;
+ * once it was answered there (PostToolUse), the card goes. Matched to `request_user_input` and
+ * `request_user_input_async`, by the names Codex gives its hooks. With this computer's own connection only (the card
+ * is posted with it), last in their lists so every hook before them keeps its trust.
+ */
+export const CODEX_QUESTION_HOOKS: readonly HookSpec[] = [
+  { event: 'PreToolUse', sub: 'question', matcher: QUESTION_TOOLS },
+  { event: 'PostToolUse', sub: 'question-done', matcher: QUESTION_TOOLS },
+]
 /** Every hook init may add to Codex, in the order they're added. */
 export const ALL_CODEX_HOOKS: readonly HookSpec[] = [
   ...CODEX_HOOKS,
@@ -192,11 +208,13 @@ export const ALL_CODEX_HOOKS: readonly HookSpec[] = [
   ...CODEX_PRESENCE_HOOKS,
   ...CODEX_NAMED_HOOKS,
   ...CODEX_HEARD_HOOKS,
+  ...CODEX_QUESTION_HOOKS,
 ]
 /** Each event as Codex names it in a hook's trust key. */
 const EVENT_LABELS: Record<string, string> = {
   SessionStart: 'session_start',
   UserPromptSubmit: 'user_prompt_submit',
+  PreToolUse: 'pre_tool_use',
   PostToolUse: 'post_tool_use',
   Stop: 'stop',
   PermissionRequest: 'permission_request',
@@ -752,6 +770,8 @@ export const codex: AppModule = {
           ...CODEX_NAMED_HOOKS,
           // Told mid-task (0.43.3): permission-done carries it where the permission hooks are; else a hook of its own.
           ...(extra && cards ? [] : CODEX_HEARD_HOOKS),
+          // Codex's own question box on a card (0.46.0): posted with this computer's own connection.
+          ...(extra ? CODEX_QUESTION_HOOKS : []),
         ]
         const wantedKeys = new Set(wanted.map(lineKey))
         const unwanted = ALL_CODEX_HOOKS.filter((spec) => !wantedKeys.has(lineKey(spec)))
@@ -787,13 +807,16 @@ export const codex: AppModule = {
                   ? ['questions handed to a thread']
                   : []),
                 ...(fresh.some((spec) => spec.sub === 'heard') ? ['answers while it works'] : []),
+                ...(fresh.some((spec) => spec.sub.startsWith('question'))
+                  ? ['questions in its own question box']
+                  : []),
               ])
             report({
               ok: true,
               // Turned off as asked (0.43.3: its every-call hook for told mid-task goes in at once): say what went.
               text:
                 merged.changed && !(removed.changed && !cards)
-                  ? `Installed or updated Codex’s session-start pickup, next-message hand-off, card, name and Stop check hooks${extra ? `, ${cards ? 'its permission-prompt hooks (a card when Codex waits for your OK; --no-permission-cards leaves them out) ' : ''}and its session-end hook (Pending You hears when a thread is open)` : ''} in ${file.path}. Codex runs them once you trust them (how: below).`
+                  ? `Installed or updated Codex’s session-start pickup, next-message hand-off, card, name and Stop check hooks${extra ? `, ${cards ? 'its permission-prompt hooks (a card when Codex waits for your OK; --no-permission-cards leaves them out), ' : ''}its question-box hooks (a card when Codex asks through its own question box) and its session-end hook (Pending You hears when a thread is open)` : ''} in ${file.path}. Codex runs them once you trust them (how: below).`
                   : removed.changed
                     ? `Took out Codex’s permission-prompt hooks, as you asked: no card when Codex waits for your OK. To turn them on: npx pendingyou init --app codex --permission-cards${originArgs(ictx.origin)}`
                     : 'Codex’s hooks were already installed.',
@@ -898,6 +921,7 @@ export const codex: AppModule = {
     if (skill) steps.push(skill)
     await rm(join(configDir(io), 'codex-threads.json'), { force: true })
     await rm(join(configDir(io), 'codex-listen'), { recursive: true, force: true })
+    await removeQuestionFiles(io)
     await removePresenceFiles(io, 'codex')
     await rm(manifestPath(io), { force: true })
     return steps
@@ -1026,6 +1050,18 @@ export const codex: AppModule = {
         : CODEX_HEARD_HOOKS.map((spec) => spec.sub),
       null,
     )
+    // Codex's own question box (0.46.0): its hooks need this computer's own connection, and a Codex whose hooks see
+    // its question tools.
+    const questionText = extraLine(
+      'Questions:',
+      'a card when Codex asks through its own question box',
+      CODEX_QUESTION_HOOKS.map((spec) => spec.sub),
+      !ownConnection
+        ? notOwn
+        : detected && !atLeast(detected.version, CODEX_QUESTION_MIN)
+          ? `off: needs Codex ${CODEX_QUESTION_MIN} or later (this is ${detected.version}), whose hooks see its question box`
+          : null,
+    )
     const wakes = detected
       ? atLeast(detected.version, detected.command ? CODEX_APP_WAKE : CODEX_WAKE)
       : false
@@ -1050,6 +1086,7 @@ export const codex: AppModule = {
       presenceText,
       namedText,
       midTaskText,
+      questionText,
       `  ${mark(wakes)} Wake: ${
         wakes
           ? detected?.command

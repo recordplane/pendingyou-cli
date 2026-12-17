@@ -68,11 +68,12 @@ import { open } from 'node:fs/promises'
 import { getJson } from './api.ts'
 import { codexSeesAnswers } from './apps/codex.ts'
 import { hasHeard, turnEnded } from './apps/codex-midturn.ts'
+import { questionsEnded, questionUnderWay } from './apps/codex-question.ts'
 import { markNudged, turnRecord } from './apps/codex-wake.ts'
 import { APP_NAMES, type AppId, DEFAULT_APP } from './apps/ids.ts'
 import { DEFAULT_ORIGIN } from './args.ts'
 import { asksQuestion, wordsOf } from './asked.ts'
-import { asksToTypeHere, cardFits, confirmReason, sessionLink, telling } from './confirm.ts'
+import { asksToTypeHere, cardFits, confirmReason, onCard, sessionLink } from './confirm.ts'
 import { readCredential } from './credentials.ts'
 import { isHandedWake } from './format.ts'
 import type { Io } from './io.ts'
@@ -273,39 +274,8 @@ function questionsIn(plain: string): string[] {
   return last.endsWith('?') && !found.includes(last) ? [...found, last] : found
 }
 
-/** Words a question says to whoever it asks, which no card's title needs: “Which DNS host do you want me to use?”. */
-const ASKING = new Set([
-  'you',
-  'your',
-  'want',
-  'do',
-  'does',
-  'i',
-  'me',
-  'we',
-  'us',
-  'should',
-  'shall',
-  'would',
-  'like',
-  'to',
-  'use',
-])
-/** The words of a question or a title that tell it apart (confirm.ts's `telling`), with ASKING's left out. */
-const tellingOf = (text: string) => telling(text).filter((word) => !ASKING.has(word))
-
-/**
- * Whether a question is one an open card asks already (0.44.1): two or more of the words that tell one apart
- * (tellingOf), every one of them in the other. “Still waiting: which DNS host for the new domain?” and “Which DNS host do
- * you want?” are the card “Which DNS host for the new domain?”; “Which do you want?” says too little to be any card.
- */
-export function onCard(question: string, title: string): boolean {
-  const asked = tellingOf(question)
-  const titled = tellingOf(title)
-  const within = (part: string[], whole: string[]) =>
-    part.length >= 2 && part.every((word) => whole.includes(word))
-  return within(titled, asked) || within(asked, titled)
-}
+/** Whether a question is one an open card asks already (0.44.1): confirm.ts's, since 0.46.0 shared with Codex's question hook. */
+export { onCard }
 
 /** The questions for the person outside its recaps (questionsIn), as the Stop check matches them to open cards. */
 export const questionsOutsideRecaps = (text: string) => questionsIn(withoutRecaps(plainText(text)))
@@ -750,7 +720,15 @@ async function turnOf(io: Io, input: StopInput, app: AppId): Promise<Turn | null
     const handed = Boolean(record?.delegated) || input.handed === true
     return {
       text: final,
-      posted: Boolean(record?.cards.length),
+      // Codex's own question box (0.46.0): a question its hook is putting on a card counts, before the card is up.
+      posted:
+        Boolean(record?.cards.length) ||
+        (app === 'codex' &&
+          (await questionUnderWay(
+            io,
+            typeof input.session_id === 'string' ? input.session_id : null,
+            input.turn_id,
+          ))),
       cards: record?.cards ?? [],
       handed,
       // Whether their own message asked (0.36.0): what Codex's next-message hook recorded, or Pi's run's prompt.
@@ -817,6 +795,14 @@ export async function stopcheck(io: Io, options: { origin: string; app?: AppId }
         input.session_id,
         typeof input.turn_id === 'string' ? input.turn_id : null,
       )
+      // Its own question box (0.46.0, apps/codex-question.ts): a card for a question whose call never came back (Codex
+      // refused it, or Esc) is withdrawn, since nothing in this turn can still be waiting for it.
+      if (typeof input.turn_id === 'string' && input.turn_id)
+        await questionsEnded(io, {
+          origin: options.origin,
+          thread: input.session_id,
+          turn: input.turn_id,
+        })
       if (await hasHeard(io, input.session_id))
         io.background([
           'listen',

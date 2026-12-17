@@ -207,6 +207,41 @@ export const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+
 export const telling = (words: string | null) =>
   words === null ? [] : [...new Set(wordsOf(words).filter((word) => !COMMON.has(word)))]
 
+/** Words a question says to whoever it asks, which no card's title needs: “Which DNS host do you want me to use?”. */
+const ASKING = new Set([
+  'you',
+  'your',
+  'want',
+  'do',
+  'does',
+  'i',
+  'me',
+  'we',
+  'us',
+  'should',
+  'shall',
+  'would',
+  'like',
+  'to',
+  'use',
+])
+/** The words of a question or a title that tell it apart (telling), with ASKING's left out. */
+const tellingOf = (text: string) => telling(text).filter((word) => !ASKING.has(word))
+
+/**
+ * Whether a question is one a card asks already (0.44.1; here since 0.46.0, which Codex's question hook shares): two or
+ * more of the words that tell one apart (tellingOf), every one of them in the other. “Still waiting: which DNS host for
+ * the new domain?” and “Which DNS host do you want?” are the card “Which DNS host for the new domain?”; “Which do you
+ * want?” says too little to be any card.
+ */
+export function onCard(question: string, title: string): boolean {
+  const asked = tellingOf(question)
+  const titled = tellingOf(title)
+  const within = (part: string[], whole: string[]) =>
+    part.length >= 2 && part.every((word) => whole.includes(word))
+  return within(titled, asked) || within(asked, titled)
+}
+
 /**
  * Whether a card asks for this: one posted in the turn (`posted`: the words its call carried) or one still open
  * (`open`: its title). A card fits when it names everything that tells the words apart ("erase" and "disk12" for

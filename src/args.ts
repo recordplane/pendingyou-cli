@@ -42,6 +42,11 @@ export type Command =
   /** Codex's PostToolUse hook on every call (0.43.3), where the permission hooks aren't installed: told mid-task. */
   | { name: 'heard'; origin: string; app?: AppId }
   /**
+   * Codex's question hooks (0.46.0, apps/codex-question.ts): `question` is PreToolUse's on its own question tools,
+   * `question-done` PostToolUse's.
+   */
+  | { name: 'question' | 'question-done'; origin: string; app?: AppId }
+  /**
    * Claude Code's permission-prompt hooks (0.13.0, permission.ts): `permission` is PermissionRequest's,
    * `permission-done` PostToolUse's, PostToolUseFailure's and SessionEnd's, and `notify` Notification's (0.16.0).
    */
@@ -69,6 +74,8 @@ export type Command =
     }
   /** What they start in the background: the worker that posts, changes and withdraws one session's card. */
   | { name: 'permission-card'; origin: string; session: string; worker: string }
+  /** What Codex's question hook starts in the background (0.46.0): the worker that posts and settles a thread's cards. */
+  | { name: 'question-card'; origin: string; session: string; worker: string }
   /**
    * What `posted` starts in the background (0.11.0): wakes one Codex thread when its cards are answered. OpenCode's
    * plugin and Pi's extension start one per session (0.12.0) and start the turn themselves. `--handed` (0.14.0) is
@@ -293,6 +300,9 @@ const COMMANDS = new Set([
   'permission-done',
   'notify',
   'permission-card',
+  'question',
+  'question-done',
+  'question-card',
   'presence',
   'herdr',
   'machine',
@@ -329,6 +339,9 @@ const FLAGS: Record<string, Record<string, boolean>> = {
   'permission-done': { origin: true, app: true },
   notify: { origin: true, app: true },
   'permission-card': { origin: true, session: true, worker: true },
+  question: { origin: true, app: true },
+  'question-done': { origin: true, app: true },
+  'question-card': { origin: true, session: true, worker: true },
   presence: {
     origin: true,
     app: true,
@@ -434,6 +447,8 @@ export const HOOK_COMMANDS: ReadonlySet<string> = new Set([
   'permission',
   'permission-done',
   'notify',
+  'question',
+  'question-done',
   'presence',
 ])
 
@@ -625,6 +640,25 @@ export function parseArgs(
       )
         throw new UsageError('permission-card needs --session <id> and --worker <id>.')
       return { name: 'permission-card', origin, session, worker }
+    }
+    // Not in USAGE: Codex's question hooks (0.46.0, apps/codex-question.ts).
+    case 'question':
+    case 'question-done':
+      none()
+      return { name: first, origin, ...app() }
+    // Not in USAGE: what Codex's question hook starts in the background, one per thread (apps/codex-question.ts).
+    case 'question-card': {
+      none()
+      const session = text('session')
+      const worker = text('worker')
+      if (
+        session === undefined ||
+        !THREAD.test(session) ||
+        !worker ||
+        !/^[0-9a-f]{8,64}$/.test(worker)
+      )
+        throw new UsageError('question-card needs --session <id> and --worker <id>.')
+      return { name: 'question-card', origin, session, worker }
     }
     // Not in USAGE: the SessionEnd hook and what the apps run to say a session is open or closed (presence.ts).
     case 'presence': {

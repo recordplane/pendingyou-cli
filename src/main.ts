@@ -5,6 +5,7 @@ import { HOOK_DEADLINE_MS, refreshInBackground, SignInNeeded, Unavailable } from
 import { antigravityHook, isAgyHook } from './apps/antigravity-hooks.ts'
 import { setAnswerWait } from './apps/codex.ts'
 import { heardHook } from './apps/codex-midturn.ts'
+import { questionDone, questionHook, questionWorker } from './apps/codex-question.ts'
 import { listen, listenHanded, posted } from './apps/codex-wake.ts'
 import { DEFAULT_APP } from './apps/ids.ts'
 import { appModule } from './apps/registry.ts'
@@ -68,6 +69,18 @@ async function run(io: Io, command: Command, hook: HookRun = { fallback: '' }): 
     // Codex's PostToolUse on every call (0.43.3) where the permission hooks aren't installed: told mid-task.
     case 'heard':
       return heardHook(io)
+    // Codex's question hooks (0.46.0): a card when Codex asks through its own question box. A hook line with another
+    // app does nothing.
+    case 'question':
+      return command.app === 'codex' ? questionHook(io, { origin: command.origin }) : 0
+    case 'question-done':
+      return command.app === 'codex' ? questionDone(io, { origin: command.origin }) : 0
+    case 'question-card':
+      // Detached and quiet, like permission-card: nobody reads what it prints.
+      try {
+        await questionWorker(io, command)
+      } catch {}
+      return 0
     case 'permission':
     case 'permission-done':
     case 'notify': {

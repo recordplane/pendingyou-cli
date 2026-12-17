@@ -63,6 +63,7 @@
 
 import { getJson, postJson, SignInNeeded, Unavailable } from './api.ts'
 import { turnBegan } from './apps/codex-midturn.ts'
+import { settleQuestions } from './apps/codex-question.ts'
 import {
   computerNames,
   hearsOnly,
@@ -410,6 +411,16 @@ export async function pickup(
     // (permission.ts).
     if (mode === 'handoff' && isPromptApp(app))
       await settlePrompts(io, { session: input.session, event: 'prompt' })
+    // A Codex question asked in its own question box (0.46.0, apps/codex-question.ts): an earlier turn's async one is
+    // answered by the person's own message; a blocking one still on a card was closed without an answer. A session
+    // start does the same (no message: an async one stays), and picks up a settle whose worker was cut off.
+    if (app === 'codex')
+      await settleQuestions(io, {
+        origin,
+        thread: input.session,
+        turn: input.turn,
+        prompt: input.prompt,
+      })
     // What this computer knew of the session before this message's own presence (0.23.0, loaded.ts).
     const known =
       mode === 'handoff' && app === DEFAULT_APP && input.session

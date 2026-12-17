@@ -38,6 +38,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, readdir, readFile, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { postJson, SignInNeeded } from './api.ts'
+import { questionsEnded } from './apps/codex-question.ts'
 import { keepListening, markOpen, reportThreads, threadNames } from './apps/codex-wake.ts'
 import type { AppId } from './apps/ids.ts'
 import { DEFAULT_ORIGIN } from './args.ts'
@@ -633,6 +634,8 @@ async function presenceHook(io: Io, origin: string, app: AppId): Promise<void> {
   const transcript = text(input.transcript_path)
   if (input.hook_event_name === 'SessionEnd') {
     await endPrompts(io, session)
+    // Codex's own question box (0.46.0): a blocking question can't be waiting once its thread closed.
+    if (app === 'codex') await questionsEnded(io, { origin, thread: session, turn: null })
     if (app === 'codex') await release(io, app, session)
     await announce(io, origin, app, { state: 'closed', session, cwd, transcript })
     // Its Herdr pane's badges come off (0.17.0), in the background: SessionEnd hooks share a second and a half.
