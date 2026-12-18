@@ -43,15 +43,23 @@
 //   with none on PATH, init, status and the listener run the app's, and the hooks are trusted in its codex's /hooks.
 //   Save on pendingyou in its MCP settings writes the table again without http_headers_helper (and the approval mode):
 //   init's last lines say so, status names the dropped helper, and running init again puts it back.
+// - Native Windows (0.47.0, windows.ts; Codex's source at rust-v0.178.0): Codex there runs `http_headers_helper` with
+//   `%COMSPEC% /Q /D /C`, and its hooks with PowerShell, so the helper's line runs the .cmd launcher and each hook has a
+//   `commandWindows` (windows.ts's windowsHook) that Codex runs and trusts there in place of `command`. Its codex is a
+//   real codex.exe only (findWindowsCodex; npm's codex.cmd is refused, plainly). The hooks: pickup, handoff, posted,
+//   Stop, named and the question box's two. Not yet: the wake (`codex queue` from a listener), presence and the
+//   permission cards; status says so, a line each. Trust keys are spelled as Codex spells the hooks.json path there
+//   (backslashes; a key it wrote in other letter case is read as the same).
 import { createHash } from 'node:crypto'
 import { realpath, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { removeSkill, saveSkill } from '../claude.ts'
 import { codexManifestPath, isAnswerWait, minutes, permissionTimeout } from '../codex-answers.ts'
 import { readCredential } from '../credentials.ts'
 import { configDir, readJson, readText, writeWhole } from '../files.ts'
 import {
   findHook,
+  type HookCommand,
   type HookGroup,
   type HookSpec,
   isOurHook,
@@ -75,6 +83,7 @@ import {
 import { connectionTitle, FINISH_SAY, setupOf, setupStatus } from '../setup.ts'
 import {
   basicString,
+  childTables,
   definedInline,
   headerOf,
   renameTable,
@@ -82,7 +91,14 @@ import {
   tableValues,
   withTable,
 } from '../toml.ts'
-import { type CodexProgram, findCodex } from './codex-app.ts'
+import {
+  checkWindowsHelper,
+  powershellWord,
+  windowsHelperCommand,
+  windowsHook,
+  windowsPaths,
+} from '../windows.ts'
+import { type CodexProgram, findCodex, findWindowsCodex, installerCodexPath } from './codex-app.ts'
 import { CODEX_QUESTION_MIN, QUESTION_TOOLS, removeQuestionFiles } from './codex-question.ts'
 import { APP_NAMES } from './ids.ts'
 import { switches } from './switch.ts'
@@ -113,18 +129,60 @@ export const CODEX_APP_WAKE = '0.149.0'
 const FROM_APP = 'the Codex app’s'
 /** How the person trusts Codex's hooks (0.22.0): in its /hooks, the way seen working (docs/assistants/codex.md). */
 const TRUST = 'type /hooks in Codex and trust'
+/** Native Windows (0.47.0): the .cmd launchers, and the parts that aren't there yet. */
+const onWindows = (io: Pick<Io, 'platform'>) => io.platform === 'win32'
+/** What status says of a part that isn't on Windows yet. */
+const NOT_ON_WINDOWS = 'not on Windows yet'
+/** Where findWindowsCodex found codex.exe when it isn't on PATH (Detected's `from`). */
+const FROM_INSTALLER = 'OpenAI’s installer'
+
+/**
+ * Why init won't set up a Codex that's only npm's codex.cmd on Windows (0.47.0): it would have to run it through cmd,
+ * which reads every word given to it (and `codex queue` carries a card's words).
+ */
+export const scriptRefusal = (path: string) =>
+  `Found only npm’s Codex here (${path}), a script init won’t run: cmd reads every word given to it. Install Codex for Windows with OpenAI’s installer, in PowerShell: powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex" Then run init again.`
+
+/**
+ * The codex to run here: findCodex's; on Windows a real codex.exe only (findWindowsCodex), by its full path, `app` when
+ * it isn't on PATH (OpenAI's installer's). Null when there's none, or only npm's codex.cmd.
+ */
+export async function codexHere(
+  io: Pick<Io, 'run' | 'home' | 'platform' | 'env'>,
+): Promise<CodexProgram | null> {
+  if (!onWindows(io)) return findCodex(io)
+  const found = await findWindowsCodex(io).catch(() => null)
+  return found?.found === 'program' ? { ...found.program, app: found.from === 'installer' } : null
+}
+
+/** How the person runs that codex at a prompt: `codex`, or its full path (sh's words; PowerShell's on Windows). */
+function commandWord(found: CodexProgram, windows: boolean): string {
+  if (!found.app) return windows ? 'codex' : found.command
+  return windows
+    ? `& ${powershellWord(found.command)}`
+    : `'${found.command.replaceAll("'", `'\\''`)}'`
+}
+
+/** The helper's line in Codex's config for this computer (cmd's on Windows); null when it can't be written there. */
+function helperLineHere(io: Pick<Io, 'env' | 'home' | 'platform'>, origin: string): string | null {
+  if (!onWindows(io)) return helperCommand(io, origin, 'codex')
+  const line = windowsHelperCommand(io, origin, 'codex')
+  return line.ok ? line.text : null
+}
 
 /**
  * How to trust the hooks (0.22.0): the one command that opens Codex here, its full path quoted when it's an app's, and
  * /hooks there; with no Codex to run, how to open one.
  */
-export function trustSteps(found: CodexProgram | null): string[] {
+export function trustSteps(found: CodexProgram | null, windows = false): string[] {
   const why = 'Codex runs Pending You’s hooks only once you trust them.'
   if (!found)
     return [
-      `${why} Open Codex in a terminal (codex, or the one that comes inside the ChatGPT app), type /hooks, look over Pending You’s hooks, and trust them.`,
+      windows
+        ? `${why} Open Codex in a terminal (codex), type /hooks, look over Pending You’s hooks, and trust them.`
+        : `${why} Open Codex in a terminal (codex, or the one that comes inside the ChatGPT app), type /hooks, look over Pending You’s hooks, and trust them.`,
     ]
-  const command = found.app ? `'${found.command.replaceAll("'", `'\\''`)}'` : found.command
+  const command = commandWord(found, windows)
   return [
     `${why} Open Codex in a terminal:`,
     '',
@@ -365,6 +423,28 @@ export function hookHash(
 const trustKey = (file: string, event: string, group: number, handler: number) =>
   `${file}:${EVENT_LABELS[event] ?? event}:${group}:${handler}`
 
+/**
+ * hooks.json's path as Codex spells it in a trust key: `source_path.display()` (hooks/src/engine/discovery.rs at
+ * rust-v0.178.0), the user layer's folder joined with "hooks.json". That folder is ~/.codex (the `dirs` crate's home:
+ * Windows' profile folder, which is %USERPROFILE%, os.homedir()'s, unless someone changed that variable) or CODEX_HOME
+ * canonicalized with its `\\?\` taken off (utils/home-dir, utils/absolute-path), as realpath gives it here. On Windows
+ * that's backslashes (a test on Linux gets path.win32's spelling, `\tmp\…`); and since Windows paths ignore case, a
+ * table Codex wrote under the same path in other letter case is taken as its spelling.
+ */
+function keySource(io: Pick<Io, 'platform'>, path: string, config: string): string {
+  if (!onWindows(io)) return path
+  const file = win32.normalize(path)
+  const lower = `${file.toLowerCase()}:`
+  const written = childTables(config, ['hooks', 'state']).find(
+    (key) => key.toLowerCase().startsWith(lower) && !key.startsWith(`${file}:`),
+  )
+  return written ? written.slice(0, file.length) : file
+}
+
+/** The line Codex runs for a hook here: on Windows its `commandWindows` when it has one (Codex's own rule). */
+const runs = (io: Pick<Io, 'platform'>, hook: { command?: unknown; commandWindows?: unknown }) =>
+  onWindows(io) && typeof hook.commandWindows === 'string' ? hook.commandWindows : hook.command
+
 /** hooks.json as Codex reads it: an object of `description` and `hooks` only (it ignores a file with anything else). */
 async function readHooksFile(
   io: Pick<Io, 'env' | 'home'>,
@@ -393,7 +473,7 @@ async function readHooksFile(
 type Trust = 'trusted' | 'changed' | 'untrusted' | 'off'
 
 async function readHookTrust(
-  io: Pick<Io, 'env' | 'home'>,
+  io: Pick<Io, 'env' | 'home' | 'platform'>,
 ): Promise<{ event: string; sub: string; trust: Trust | 'missing' }[]> {
   const file = await readHooksFile(io)
   const config = (await readText(await configPath(io)).catch(() => null)) ?? ''
@@ -401,15 +481,18 @@ async function readHookTrust(
     'json' in file && file.json.hooks && typeof file.json.hooks === 'object'
       ? (file.json.hooks as Json)
       : {}
+  const source = keySource(io, file.path, config)
   return ALL_CODEX_HOOKS.map((spec) => {
     const groups = Array.isArray(hooks[spec.event]) ? (hooks[spec.event] as HookGroup[]) : []
     for (const [g, group] of groups.entries())
       for (const [h, handler] of (group?.hooks ?? []).entries()) {
         if (typeof handler?.command !== 'string' || !isOurHook(handler.command, spec.sub)) continue
-        const state = tableValues(config, ['hooks', 'state', trustKey(file.path, spec.event, g, h)])
+        const command = runs(io, handler)
+        if (typeof command !== 'string') continue
+        const state = tableValues(config, ['hooks', 'state', trustKey(source, spec.event, g, h)])
         if (state.enabled === false) return { event: spec.event, sub: spec.sub, trust: 'off' }
         const hash = hookHash(spec.event, group.matcher, {
-          command: handler.command,
+          command,
           ...(typeof handler.timeout === 'number' ? { timeout: handler.timeout } : {}),
         })
         return {
@@ -428,7 +511,7 @@ async function readHookTrust(
 }
 
 /** Our hooks that are in hooks.json and that Codex won't run until the person trusts them (again). */
-const untrusted = async (io: Pick<Io, 'env' | 'home'>) =>
+const untrusted = async (io: Pick<Io, 'env' | 'home' | 'platform'>) =>
   (await readHookTrust(io)).filter((hook) => hook.trust === 'untrusted' || hook.trust === 'changed')
 
 /**
@@ -437,7 +520,9 @@ const untrusted = async (io: Pick<Io, 'env' | 'home'>) =>
  * rewritten it and they've trusted it again, a turn that posted an answer would look to the Stop check as if it posted
  * nothing, so the check for an answer left only in chat stays off (stopcheck.ts). False on anything it can't read.
  */
-export async function codexSeesAnswers(io: Pick<Io, 'env' | 'home'>): Promise<boolean> {
+export async function codexSeesAnswers(
+  io: Pick<Io, 'env' | 'home' | 'platform'>,
+): Promise<boolean> {
   try {
     const file = await readHooksFile(io)
     if (!('json' in file)) return false
@@ -493,7 +578,13 @@ async function writeConfig(path: string, text: string): Promise<boolean> {
  * removing ours moves them: Codex keys trust by a hook's place in its event's list, so a hook that moves up would
  * otherwise need trusting again. Every move is to a lower place, so going in order never lands on a key in use.
  */
-function keepTheirTrust(config: string, file: string, before: Json): string {
+function keepTheirTrust(
+  io: Pick<Io, 'platform'>,
+  config: string,
+  path: string,
+  before: Json,
+): string {
+  const file = keySource(io, path, config)
   let next = config
   const state = (event: string, group: number, handler: number) => [
     'hooks',
@@ -543,6 +634,10 @@ export function answerWaitWords(wait: number): string {
  */
 export async function setAnswerWait(io: Io, options: { wait: number }): Promise<number> {
   const { wait } = options
+  if (onWindows(io)) {
+    io.err('Codex’s permission prompts don’t go on a Pending You card on Windows yet.\n')
+    return 1
+  }
   const manifest = await readCodexManifest(io)
   if (!manifest) {
     io.err(
@@ -589,7 +684,7 @@ export async function setAnswerWait(io: Io, options: { wait: number }): Promise<
     return 0
   }
   io.out(
-    `\nGave Codex’s PermissionRequest hook ${spec.timeout} seconds in ${file.path}: a changed hook, which Codex skips until you trust it again.\n${trustSteps(await findCodex(io)).join('\n')}\n`,
+    `\nGave Codex’s PermissionRequest hook ${spec.timeout} seconds in ${file.path}: a changed hook, which Codex skips until you trust it again.\n${trustSteps(await codexHere(io)).join('\n')}\n`,
   )
   return 0
 }
@@ -600,6 +695,19 @@ export const codex: AppModule = {
   minVersion: CODEX_MIN,
 
   async detect(io) {
+    // Windows (0.47.0): a real codex.exe, on PATH or where OpenAI's installer puts it, run by its full path; npm's
+    // codex.cmd alone is refused, plainly.
+    if (onWindows(io)) {
+      const found = await findWindowsCodex(io).catch(() => null)
+      if (!found) return null
+      if (found.found === 'script')
+        return { version: 'installed', unusable: scriptRefusal(found.path) }
+      return {
+        version: found.program.version,
+        command: found.program.command,
+        ...(found.from === 'installer' ? { from: FROM_INSTALLER } : {}),
+      }
+    }
     // `codex` on PATH, else the Codex app's own (codex-app.ts): init, status and the listener run that one.
     const found = await findCodex(io)
     if (!found) return null
@@ -614,7 +722,6 @@ export const codex: AppModule = {
   },
 
   async usesHelper(io, origin) {
-    if (io.platform === 'win32') return false
     const server = await codexServer(io)
     return Boolean(
       server?.url && isOurHelper(server.helper) && new URL(server.url).origin === origin,
@@ -632,12 +739,9 @@ export const codex: AppModule = {
       install: async () => [],
       next: () => null,
     })
-    // Codex runs its helper and hooks with sh: not on Windows, where its setup message sets it up.
-    if (io.platform === 'win32')
-      return skip({
-        ok: true,
-        text: 'Codex on Windows isn’t set up by init yet: paste Pending You’s setup message for Codex into it instead.',
-      })
+    // Only npm's codex.cmd on Windows (findApps leaves it out already): nothing to run.
+    if (detected.unusable) return skip({ ok: false, text: detected.unusable })
+    const windows = onWindows(io)
     const helperMode = !ctx.oauth
     // The codex init runs: the one on PATH, or the Codex app's own.
     const program = detected.command ?? 'codex'
@@ -665,7 +769,7 @@ export const codex: AppModule = {
       const ours = isOurHelper(server.helper)
       if (ours && helperMode)
         action =
-          server.helper === helperCommand(io, ctx.origin, 'codex') && server.approval === 'approve'
+          server.helper === helperLineHere(io, ctx.origin) && server.approval === 'approve'
             ? 'keep'
             : 'write'
       else if (ours) action = 'write'
@@ -699,6 +803,7 @@ export const codex: AppModule = {
       app: codex,
       detected,
       signIn: mode === 'helper' ? 'connection' : 'hear',
+      ...(windows ? { cmdLaunchers: true } : {}),
       install: async (ictx) => {
         const steps: Step[] = []
         const report = (step: Step) => {
@@ -763,23 +868,36 @@ export const codex: AppModule = {
         const extra = mode === 'helper' && ictx.helper !== null
         // The wait set with codex-answers (0.34.0) is kept, and its timeout with it.
         const wait = isAnswerWait(before?.answerWait) ? before.answerWait : 0
-        const wanted = [
-          ...CODEX_HOOKS,
-          ...(extra && cards ? codexPermissionHooks(wait) : []),
-          ...(extra ? CODEX_PRESENCE_HOOKS : []),
-          ...CODEX_NAMED_HOOKS,
-          // Told mid-task (0.43.3): permission-done carries it where the permission hooks are; else a hook of its own.
-          ...(extra && cards ? [] : CODEX_HEARD_HOOKS),
-          // Codex's own question box on a card (0.46.0): posted with this computer's own connection.
-          ...(extra ? CODEX_QUESTION_HOOKS : []),
-        ]
+        // Windows (0.47.0): no permission, presence or told-mid-task hooks yet (no worker for the prompts, no keeper, no
+        // listener to have heard anything).
+        const wanted = windows
+          ? [...CODEX_HOOKS, ...CODEX_NAMED_HOOKS, ...(extra ? CODEX_QUESTION_HOOKS : [])]
+          : [
+              ...CODEX_HOOKS,
+              ...(extra && cards ? codexPermissionHooks(wait) : []),
+              ...(extra ? CODEX_PRESENCE_HOOKS : []),
+              ...CODEX_NAMED_HOOKS,
+              // Told mid-task (0.43.3): permission-done carries it where the permission hooks are; else a hook of its own.
+              ...(extra && cards ? [] : CODEX_HEARD_HOOKS),
+              // Codex's own question box on a card (0.46.0): posted with this computer's own connection.
+              ...(extra ? CODEX_QUESTION_HOOKS : []),
+            ]
         const wantedKeys = new Set(wanted.map(lineKey))
         const unwanted = ALL_CODEX_HOOKS.filter((spec) => !wantedKeys.has(lineKey(spec)))
-        const lines = Object.fromEntries(
-          wanted.map((spec) => [lineKey(spec), ictx.hookLine(spec.sub)]),
-        )
+        // Each hook's line: through the sh shim; on Windows the .cmd launcher's for PowerShell as `commandWindows`.
+        const lines: Record<string, HookCommand> = {}
+        let refused: string | null = null
+        for (const spec of wanted) {
+          if (!windows) lines[lineKey(spec)] = ictx.hookLine(spec.sub)
+          else {
+            const hook = windowsHook(io, ictx.origin, 'codex', spec.sub)
+            if (hook.ok) lines[lineKey(spec)] = hook.hook
+            else refused ??= hook.why
+          }
+        }
         const file = await readHooksFile(io)
         if ('invalid' in file) report({ ok: false, text: file.invalid })
+        else if (refused) report({ ok: false, text: `Didn’t add Codex’s hooks: ${refused}.` })
         else {
           try {
             const hooks =
@@ -814,15 +932,18 @@ export const codex: AppModule = {
             report({
               ok: true,
               // Turned off as asked (0.43.3: its every-call hook for told mid-task goes in at once): say what went.
-              text:
-                merged.changed && !(removed.changed && !cards)
+              text: windows
+                ? merged.changed || removed.changed
+                  ? `Installed or updated Codex’s session-start pickup, next-message hand-off, card, name and Stop check hooks${extra ? ' and its question-box hooks (a card when Codex asks through its own question box)' : ''} in ${file.path}, each run on Windows by ${windowsPaths(io).shim}. Codex runs them once you trust them (how: below).`
+                  : 'Codex’s hooks were already installed.'
+                : merged.changed && !(removed.changed && !cards)
                   ? `Installed or updated Codex’s session-start pickup, next-message hand-off, card, name and Stop check hooks${extra ? `, ${cards ? 'its permission-prompt hooks (a card when Codex waits for your OK; --no-permission-cards leaves them out), ' : ''}its question-box hooks (a card when Codex asks through its own question box) and its session-end hook (Pending You hears when a thread is open)` : ''} in ${file.path}. Codex runs them once you trust them (how: below).`
                   : removed.changed
                     ? `Took out Codex’s permission-prompt hooks, as you asked: no card when Codex waits for your OK. To turn them on: npx pendingyou init --app codex --permission-cards${originArgs(ictx.origin)}`
                     : 'Codex’s hooks were already installed.',
             })
             // Ask on your phone first (0.34.0, PA7): named once, with the command that sets it.
-            if (extra && cards) report({ ok: true, text: answerWaitWords(wait) })
+            if (extra && cards && !windows) report({ ok: true, text: answerWaitWords(wait) })
           } catch (error) {
             report({
               ok: false,
@@ -830,7 +951,12 @@ export const codex: AppModule = {
             })
           }
         }
-        if (!atLeast(version, detected.command ? CODEX_APP_WAKE : CODEX_WAKE))
+        if (windows)
+          report({
+            ok: true,
+            text: 'Not on Windows yet: Codex woken when you answer (an answer reaches a thread when you next write in it), Pending You hearing which threads are open, and a card when Codex waits for your OK.',
+          })
+        else if (!atLeast(version, detected.command ? CODEX_APP_WAKE : CODEX_WAKE))
           report({
             ok: true,
             text: detected.command
@@ -843,7 +969,13 @@ export const codex: AppModule = {
           codexHome: await codexHome(io),
           mcpAdded: added,
           skill: skill.skill,
-          hooks: lines,
+          // What each hook runs here (on Windows its commandWindows).
+          hooks: Object.fromEntries(
+            Object.entries(lines).map(([key, line]) => [
+              key,
+              typeof line === 'string' ? line : line.commandWindows,
+            ]),
+          ),
           helper: mode === 'helper' ? ictx.helper : null,
           setup: { since: new Date(io.now()).toISOString() },
           permissionCards: cards,
@@ -857,14 +989,19 @@ export const codex: AppModule = {
       // Asked after init's wait for the hooks' trust (trust.ts): the steps to trust them are above, when they still need it.
       next: async () => {
         const login = mode === 'oauth' && action !== 'keep'
-        const first = login ? `run ${shWord(program)} mcp login pendingyou, then ` : ''
+        const word = windows
+          ? commandWord({ command: program, version, app: Boolean(detected.from) }, true)
+          : shWord(program)
+        const first = login ? `run ${word} mcp login pendingyou, then ` : ''
         const waiting = (await untrusted(io)).length > 0
         // Codex CLI and the Codex app share ~/.codex: the app's chats run the hooks once they're trusted.
         const start = waiting
           ? 'open Codex as above, type /hooks and trust Pending You’s hooks'
-          : detected.command
-            ? 'open the Codex app and start a chat in the folder you work in'
-            : 'start codex here, or in the folder you work in'
+          : windows
+            ? 'start codex in the folder you work in, or a chat in the Codex app'
+            : detected.command
+              ? 'open the Codex app and start a chat in the folder you work in'
+              : 'start codex here, or in the folder you work in'
         // Since 0.15.0 there are hooks an earlier init didn't add: Codex skips them until they're trusted.
         const again =
           newHooks && waiting
@@ -902,7 +1039,7 @@ export const codex: AppModule = {
         if (Object.keys(rest).length === 0) await rm(file.path, { force: true })
         else await writeWhole(file.path, `${JSON.stringify(rest, null, 2)}\n`)
         // The person's own hooks that moved up keep the trust they had.
-        if (doc !== null) doc = keepTheirTrust(doc, file.path, hooks)
+        if (doc !== null) doc = keepTheirTrust(io, doc, file.path, hooks)
       }
       steps.push({
         ok: true,
@@ -940,6 +1077,7 @@ export const codex: AppModule = {
     const credential = await readCredential(io, origin, 'codex')
     const url = `${origin}/mcp`
     const why = headlessReason(io)
+    const windows = onWindows(io)
     const mark = (ok: boolean) => (ok ? 'ok     ' : 'missing')
     const helped = Boolean(server?.url && sameUrl(server.url, url) && isOurHelper(server.helper))
     const helper = helped || Boolean(manifest?.helper) || (!server && !manifest)
@@ -972,13 +1110,17 @@ export const codex: AppModule = {
         : !server.url || !sameUrl(server.url, url)
           ? `points at ${server.url}, not ${url}; run npx pendingyou init --app codex${flag} to replace it`
           : helped
-            ? `pendingyou (${server.url}), signed in through ${helperPath(io)} --app codex${server.approval === 'approve' ? '; its tools run without asking' : ''}`
+            ? `pendingyou (${server.url}), signed in through ${windows ? windowsPaths(io).helper : helperPath(io)} --app codex${server.approval === 'approve' ? '; its tools run without asking' : ''}`
             : dropped
               ? `pendingyou (${server.url}) has lost its http_headers_helper${server.approval === 'approve' ? '' : ' and default_tools_approval_mode'} (saving it in the Codex app’s MCP settings does that), so Codex can’t sign in through this computer’s sign-in; run npx pendingyou init --app codex${flag} again`
               : helper
                 ? `pendingyou (${server.url}) signs in by itself; run npx pendingyou init --app codex${flag} to use this computer’s sign-in`
                 : `pendingyou (${server.url}), signed in by Codex itself`
-    const check = helper ? await checkHelper(io, origin, 'codex') : null
+    const check = helper
+      ? windows
+        ? await checkWindowsHelper(io, origin, 'codex')
+        : await checkHelper(io, origin, 'codex')
+      : null
     const words: Record<Trust | 'missing', string> = {
       trusted: 'trusted',
       changed: 'changed since you trusted it',
@@ -1013,15 +1155,17 @@ export const codex: AppModule = {
       'Permission prompts:',
       'a card when Codex waits for your OK',
       CODEX_PERMISSION_HOOKS.map((spec) => spec.sub),
-      !ownConnection
-        ? notOwn
-        : manifest?.permissionCards === false
-          ? `off, as you chose; for a card when Codex waits for your OK, run npx pendingyou init --app codex --permission-cards${flag}`
-          : null,
+      windows
+        ? NOT_ON_WINDOWS
+        : !ownConnection
+          ? notOwn
+          : manifest?.permissionCards === false
+            ? `off, as you chose; for a card when Codex waits for your OK, run npx pendingyou init --app codex --permission-cards${flag}`
+            : null,
     )
     const wait = isAnswerWait(manifest?.answerWait) ? manifest.answerWait : 0
     const askFirst =
-      ownConnection && manifest?.permissionCards !== false
+      ownConnection && manifest?.permissionCards !== false && !windows
         ? `          Ask on your phone first: ${
             wait > 0
               ? `${minutes(wait)}: a permission prompt waits that long for Allow or Deny on its card, then Codex asks in its terminal (npx pendingyou codex-answers --wait 0 turns it off)`
@@ -1032,12 +1176,14 @@ export const codex: AppModule = {
       'Presence:',
       'tells Pending You when this session is open',
       CODEX_PRESENCE_HOOKS.map((spec) => spec.sub),
-      ownConnection ? null : notOwn,
+      windows ? NOT_ON_WINDOWS : ownConnection ? null : notOwn,
     )
     // A thread that only said its name (0.42.0): woken for a question handed to it once its hook is trusted.
     const namedText = extraLine(
       'Handed questions:',
-      'a question you hand a thread that said its name to Pending You wakes it',
+      windows
+        ? 'a question you hand a thread that said its name to Pending You reaches it with your next message there'
+        : 'a question you hand a thread that said its name to Pending You wakes it',
       CODEX_NAMED_HOOKS.map((spec) => spec.sub),
       null,
     )
@@ -1048,7 +1194,8 @@ export const codex: AppModule = {
       ownConnection && manifest?.permissionCards !== false
         ? ['permission-done']
         : CODEX_HEARD_HOOKS.map((spec) => spec.sub),
-      null,
+      // It tells what a listener heard, and there's none on Windows yet.
+      windows ? NOT_ON_WINDOWS : null,
     )
     // Codex's own question box (0.46.0): its hooks need this computer's own connection, and a Codex whose hooks see
     // its question tools.
@@ -1062,13 +1209,22 @@ export const codex: AppModule = {
           ? `off: needs Codex ${CODEX_QUESTION_MIN} or later (this is ${detected.version}), whose hooks see its question box`
           : null,
     )
-    const wakes = detected
-      ? atLeast(detected.version, detected.command ? CODEX_APP_WAKE : CODEX_WAKE)
-      : false
+    const wakes =
+      detected && !windows
+        ? atLeast(detected.version, detected.command ? CODEX_APP_WAKE : CODEX_WAKE)
+        : false
     const lines = [
       `Pending You for Codex · ${origin}${why ? ` · no browser here (${why})` : ''}`,
       `  ${mark(signOk)} Sign-in: ${signText}`,
-      `  ${mark(detected !== null)} Codex: ${detected ? `${detected.version}${detected.command ? ` (${FROM_APP}: ${detected.command})` : ''}` : 'not found on PATH, nor the Codex app'}`,
+      `  ${mark(detected !== null && !detected.unusable)} Codex: ${
+        detected?.unusable
+          ? detected.unusable
+          : detected
+            ? `${detected.version}${detected.command ? ` (${windows ? detected.command : `${FROM_APP}: ${detected.command}`})` : ''}`
+            : windows
+              ? `no codex.exe on PATH, nor in ${installerCodexPath(io.env, io.home)}`
+              : 'not found on PATH, nor the Codex app'
+      }`,
       `  ${mark(mcpOk)} MCP server: ${mcpText}`,
       ...(check
         ? [
@@ -1087,13 +1243,15 @@ export const codex: AppModule = {
       namedText,
       midTaskText,
       questionText,
-      `  ${mark(wakes)} Wake: ${
-        wakes
-          ? detected?.command
-            ? 'codex queue wakes a chat the Codex app has open when you answer, while the app runs (one it let go, idle 3 hours or behind 10 newer idle chats, hears it when you open it again)'
-            : 'codex queue wakes a thread when you answer, even while it’s idle'
-          : `needs Codex ${detected?.command ? CODEX_APP_WAKE : CODEX_WAKE} or later${detected ? ` (this is ${detected.version})` : ''}; until then an answer reaches a thread when you next write in it`
-      }`,
+      windows
+        ? `          Wake: ${NOT_ON_WINDOWS}; an answer reaches a thread when you next write in it`
+        : `  ${mark(wakes)} Wake: ${
+            wakes
+              ? detected?.command
+                ? 'codex queue wakes a chat the Codex app has open when you answer, while the app runs (one it let go, idle 3 hours or behind 10 newer idle chats, hears it when you open it again)'
+                : 'codex queue wakes a thread when you answer, even while it’s idle'
+              : `needs Codex ${detected?.command ? CODEX_APP_WAKE : CODEX_WAKE} or later${detected ? ` (this is ${detected.version})` : ''}; until then an answer reaches a thread when you next write in it`
+          }`,
     ]
     const setup = setupStatus(NAME, signIn.state === 'ok' ? setupOf(signIn.for) : null)
     if (setup) lines.push(`  ${setup === 'finished' ? 'ok     ' : '       '} Setup: ${setup}`)
@@ -1101,7 +1259,9 @@ export const codex: AppModule = {
     const ready = reaches && signIn.state === 'ok' && mcpOk && hooksOk
     lines.push(
       ready
-        ? 'Ready: Codex hears answers right away (report_setup hears "instant").'
+        ? windows
+          ? 'Ready: Codex hears answers with your next message in a thread; on Windows nothing wakes an idle one yet (report_setup hears "while-working").'
+          : 'Ready: Codex hears answers right away (report_setup hears "instant").'
         : reaches && mcpOk
           ? 'Not ready: Codex hears answers only while it’s working until the lines marked missing are fixed.'
           : 'Not ready: Codex here can’t reach Pending You until the lines marked missing are fixed.',
@@ -1112,7 +1272,7 @@ export const codex: AppModule = {
   async untrustedHooks(io): Promise<HookTrust | null> {
     if ((await untrusted(io)).length === 0) return null
     return {
-      lines: trustSteps(await findCodex(io)),
+      lines: trustSteps(await codexHere(io), onWindows(io)),
       trusted: async () => (await untrusted(io)).length === 0,
     }
   },

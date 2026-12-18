@@ -21,6 +21,8 @@ type Json = Record<string, unknown>
 export interface HookEntry {
   type?: string
   command?: string
+  /** What Codex runs on Windows in place of `command` (0.47.0, windows.ts's windowsHook). */
+  commandWindows?: string
   timeout?: number
 }
 export interface HookGroup {
@@ -93,20 +95,29 @@ export function findHook(hooks: Json, event: string, sub: string): HookEntry | u
 }
 
 /**
+ * A hook's command line: one line, or (Codex on Windows, 0.47.0) the line Codex runs there, `commandWindows`, beside the
+ * one it would run anywhere else.
+ */
+export type HookCommand = string | { command: string; commandWindows: string }
+
+/**
  * Adds our hooks, or updates them in place (a new command, a line an older version wrote, one copied from another
- * app): `lines` holds each event's command line. Returns the hooks (a copy) and whether anything changed.
+ * app): `lines` holds each event's command line. Returns the hooks (a copy) and whether anything changed. A line alone
+ * leaves a `commandWindows` that's there as it was.
  */
 export function mergeHooks(
   hooks: Json,
   specs: readonly HookSpec[],
-  lines: Readonly<Record<string, string>>,
+  lines: Readonly<Record<string, HookCommand>>,
   where: string,
 ): { hooks: Json; changed: boolean } {
   const next = structuredClone(hooks)
   let changed = false
   for (const spec of specs) {
-    const wanted = lines[lineKey(spec)] ?? lines[spec.event]
-    if (wanted === undefined) continue
+    const given = lines[lineKey(spec)] ?? lines[spec.event]
+    if (given === undefined) continue
+    const wanted = typeof given === 'string' ? given : given.command
+    const windows = typeof given === 'string' ? undefined : given.commandWindows
     if (next[spec.event] !== undefined && !Array.isArray(next[spec.event]))
       throw new PlainError(`${where}’s ${spec.event} hooks aren’t a list, so I left them alone.`)
     const groups = Array.isArray(next[spec.event]) ? (next[spec.event] as HookGroup[]) : []
@@ -117,7 +128,14 @@ export function mergeHooks(
     if (ours.length === 0) {
       groups.push({
         ...(spec.matcher ? { matcher: spec.matcher } : {}),
-        hooks: [{ type: 'command', command: wanted, ...(timeout === null ? {} : { timeout }) }],
+        hooks: [
+          {
+            type: 'command',
+            command: wanted,
+            ...(windows === undefined ? {} : { commandWindows: windows }),
+            ...(timeout === null ? {} : { timeout }),
+          },
+        ],
       })
       changed = true
     }
@@ -126,9 +144,11 @@ export function mergeHooks(
         if (
           isOurHook(hook.command, spec.sub) &&
           (hook.command !== wanted ||
+            (windows !== undefined && hook.commandWindows !== windows) ||
             (timeout === null ? 'timeout' in hook : hook.timeout !== timeout))
         ) {
           hook.command = wanted
+          if (windows !== undefined) hook.commandWindows = windows
           if (timeout === null) delete hook.timeout
           else hook.timeout = timeout
           changed = true

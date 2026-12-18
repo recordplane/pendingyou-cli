@@ -25,7 +25,7 @@ import { hookCommand } from './claude.ts'
 import { readCredential, saveConnectionClient } from './credentials.ts'
 import { readText } from './files.ts'
 import { hookLine, originArgs } from './hooks.ts'
-import { type Installed, installCli, pruneCli, removeCli } from './install.ts'
+import { type Installed, installCli, pruneCli, removeCli, windowsHookNode } from './install.ts'
 import type { Io } from './io.ts'
 import { linkClients } from './link.ts'
 import { keyForSignIn, proveConnections } from './machine.ts'
@@ -36,6 +36,18 @@ import { checkSignIn, logout, type SignedIn, signInApps, titleFrom, titleHere } 
 import { markLinked } from './state.ts'
 import { trustHooks } from './trust.ts'
 import { VERSION } from './version.ts'
+import {
+  removeWindowsLaunchers,
+  windowsHelperCommand,
+  windowsPaths,
+  writeWindowsLaunchers,
+} from './windows.ts'
+
+/** cmd's line for an app's helper on Windows, or null when it can't be written (installLaunchers said why). */
+const windowsHelperLine = (io: Io, origin: string, app: AppId) => {
+  const line = windowsHelperCommand(io, origin, app)
+  return line.ok ? line.text : null
+}
 
 /** Each step as init prints it: `ok` or `check`, then what happened. */
 const line = (step: Step) => `  ${step.ok ? 'ok     ' : 'check  '} ${step.text}\n`
@@ -50,6 +62,11 @@ async function findApps(
   for (const app of APPS) {
     if (wanted ? !wanted.includes(app.id) : app.optIn) continue
     const detected = await app.detect(io)
+    // Found, but not something init can set up (0.47.0: npm's codex.cmd alone on Windows): said, and left out.
+    if (detected?.unusable) {
+      problems.push(detected.unusable)
+      continue
+    }
     if (!detected) {
       if (wanted)
         problems.push(`${app.name} isn’t on this computer’s PATH. Install it, then run init again.`)
@@ -80,13 +97,15 @@ export interface InitOptions {
 
 /**
  * The shared parts every app's hooks and MCP server use: this version's private copy, the shim, the helper (for an app
- * whose MCP server signs in through it) and the stdio bridge's launcher (for one that runs the bridge).
+ * whose MCP server signs in through it) and the stdio bridge's launcher (for one that runs the bridge). On Windows
+ * (0.47.0), for an app that runs them (`cmd`: Codex), the .cmd launchers instead: the helper and the hooks' shim.
  */
 async function installShared(
   io: Io,
   helped: boolean,
   bridged: boolean,
   report: (step: Step) => void,
+  cmd: { origin: string; apps: readonly AppId[] } | null = null,
 ): Promise<{ copy: Installed | null; helper: boolean; bridge: boolean }> {
   let copy: Installed | null = null
   // The hooks' own copy of this version, unless PENDINGYOU_SELF says what they run.
@@ -122,7 +141,9 @@ async function installShared(
   }
   if (!copy) return { copy, helper: false, bridge: false }
   let helper = false
-  if (helped) {
+  if (io.platform === 'win32') {
+    if (cmd) helper = await installLaunchers(io, copy, cmd, report)
+  } else if (helped) {
     const written = await writeHelper(io, copy).catch(() => null)
     helper = written !== null
     report(
@@ -158,6 +179,46 @@ async function installShared(
     )
   }
   return { copy, helper, bridge }
+}
+
+/**
+ * The .cmd launchers Codex runs on Windows (0.47.0, windows.ts), for this version's private copy and the Node the hooks
+ * should run, once each app's helper line can be written for them. Whether the helper is there now.
+ */
+async function installLaunchers(
+  io: Io,
+  copy: Installed,
+  cmd: { origin: string; apps: readonly AppId[] },
+  report: (step: Step) => void,
+): Promise<boolean> {
+  const where = 'the launchers Codex runs on Windows'
+  for (const app of cmd.apps) {
+    const line = windowsHelperCommand(io, cmd.origin, app)
+    if (!line.ok) {
+      report({ ok: false, text: `Couldn’t write ${where}: ${line.why}.` })
+      return false
+    }
+  }
+  const written = await writeWindowsLaunchers(io, {
+    node: await windowsHookNode(io),
+    script: copy.script,
+  }).catch(() => null)
+  if (!written?.ok) {
+    report({
+      ok: false,
+      text: written
+        ? `Couldn’t write ${where}: ${written.why}.`
+        : `Couldn’t write ${where} to ${windowsPaths(io).bin}. Run init again.`,
+    })
+    return false
+  }
+  report({
+    ok: true,
+    text: written.changed
+      ? `Saved ${where} (the sign-in helper and the hooks’ shim) in ${windowsPaths(io).bin}.`
+      : `${where[0]?.toUpperCase()}${where.slice(1)} were already in place.`,
+  })
+  return true
 }
 
 /** init's last lines: one app's own, or a line each and the sentence they share. */
@@ -273,7 +334,14 @@ export async function init(io: Io, options: InitOptions): Promise<number> {
   // The helper for an app whose MCP server signs in through it; the bridge for one that runs it instead.
   const helped = setUp.some((each) => each.signIn === 'connection' && !each.bridged)
   const bridged = setUp.some((each) => each.bridged)
-  const shared = await installShared(io, helped, bridged, report)
+  const cmdApps = setUp.filter((each) => each.cmdLaunchers).map((each) => each.app.id)
+  const shared = await installShared(
+    io,
+    helped,
+    bridged,
+    report,
+    cmdApps.length ? { origin: options.origin, apps: cmdApps } : null,
+  )
   const installed: { each: Prepared; ictx: InstallContext; done: Step[] }[] = []
   for (const each of setUp) {
     if (setUp.length > 1) io.out(`${each.app.name}:\n`)
@@ -286,7 +354,11 @@ export async function init(io: Io, options: InitOptions): Promise<number> {
         io.platform === 'win32'
           ? hookCommand(io, options.origin, sub, shared.copy)
           : hookLine(shimPath(io), options.origin, each.app.id, sub),
-      helper: shared.helper ? helperCommand(io, options.origin, each.app.id) : null,
+      helper: !shared.helper
+        ? null
+        : each.cmdLaunchers
+          ? windowsHelperLine(io, options.origin, each.app.id)
+          : helperCommand(io, options.origin, each.app.id),
       bridge: shared.bridge && each.bridged ? bridgeCommand(io, options.origin, each.app.id) : null,
       signedIn: how === 'signed-in' || how === 'already',
     }
@@ -405,6 +477,8 @@ export async function uninstall(
     if (await removeBridge(io))
       io.out(line({ ok: true, text: 'Removed the bridge to Pending You.' }))
     await removeShim(io)
+    if (io.platform === 'win32' && (await removeWindowsLaunchers(io)))
+      io.out(line({ ok: true, text: 'Removed the launchers Codex ran on Windows.' }))
   }
   for (const text of after) io.out(`${text}\n`)
   io.out(`To connect again: npx -y pendingyou@latest init${originArgs(options.origin)}\n`)

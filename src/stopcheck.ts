@@ -803,7 +803,8 @@ export async function stopcheck(io: Io, options: { origin: string; app?: AppId }
           thread: input.session_id,
           turn: input.turn_id,
         })
-      if (await hasHeard(io, input.session_id))
+      // A wake held through the turn goes now (0.43.3); not on Windows yet, where nothing listens.
+      if (io.platform !== 'win32' && (await hasHeard(io, input.session_id)))
         io.background([
           'listen',
           '--app',

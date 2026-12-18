@@ -118,6 +118,25 @@ settings: that writes the table again without `http_headers_helper` (and `defaul
 signing in through this computer's sign-in. `status` says so when it happens; `npx -y pendingyou@latest init` puts it
 back.
 
+**On Windows** (0.47.0), in PowerShell or a Command Prompt, `npx -y pendingyou@latest init` sets Codex up too: Codex's
+own `codex.exe` (on PATH, or where OpenAI's installer puts it, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`; npm's
+`codex.cmd` alone is refused, with how to install Codex's own), the same sign-in for this computer, two small launchers
+in `%USERPROFILE%\.config\pendingyou\bin` (`pendingyou-mcp-headers.cmd` and `pendingyou-hook.cmd`), and in
+`%USERPROFILE%\.codex\config.toml`:
+
+```toml
+[mcp_servers.pendingyou]
+url = "https://www.pendingyou.com/mcp"
+http_headers_helper = "\"%USERPROFILE%\\.config\\pendingyou\\bin\\pendingyou-mcp-headers.cmd\" --app codex"
+default_tools_approval_mode = "approve"
+```
+
+The skill, and the session start, message, card, Stop, name and question-box hooks, each with a `commandWindows` that
+PowerShell runs (`& 'C:\Users\Ann Lee\.config\pendingyou\bin\pendingyou-hook.cmd' pickup --app codex; exit 0`). Trust
+them in Codex's `/hooks` as anywhere. Not on Windows yet: a thread woken when you answer (it hears your answer with
+your next message there), which sessions are open, and a card when Codex waits for your OK; `status` says so, a line
+each.
+
 When you answer a card a Codex thread posted, a small listener `init`'s hooks start for that thread puts a message into
 it with `codex queue`: “Pending You: your person answered “…” (req_…). Call get_request …”, which reads your answer (the
 answer itself never goes in a command's arguments, where other programs could see it). Codex starts a turn at

@@ -972,7 +972,8 @@ async function listening(
  */
 export async function keepListening(io: Io, origin: string, thread: string): Promise<void> {
   try {
-    if (!THREAD.test(thread)) return
+    // Not on Windows yet (0.47.0): the wake there is its own piece of work (codex queue from a listener on Windows).
+    if (!THREAD.test(thread) || io.platform === 'win32') return
     const { threads } = await load(io, 'codex')
     const now = io.now()
     // Cards waiting, or (0.43.3) a wake held for it through a turn: its listener queues it once the turn is over.

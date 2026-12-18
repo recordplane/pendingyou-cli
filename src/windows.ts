@@ -1,6 +1,7 @@
-// Groundwork for native Windows (2026-12-17): the launchers and command lines Codex needs there, as pure functions and
-// one writer. Nothing in init calls them yet: init still skips Codex, OpenCode, Pi and Antigravity on Windows, and
-// Claude Code's Windows setup is as it was (claude.ts's hookCommand). docs/apps.md, "Windows", says what's here.
+// Native Windows (2026-12-17): the launchers and command lines Codex needs there. Since 0.47.0 init sets Codex up with
+// them (init.ts writes the launchers, apps/codex.ts the helper's line and the hooks' lines); OpenCode, Pi and
+// Antigravity are still skipped on Windows, and Claude Code's Windows setup is as it was (claude.ts's hookCommand).
+// docs/apps.md, "Windows", says what's here.
 //
 // How Codex runs things on Windows (its source at tag rust-v0.178.0):
 // - the MCP server's `http_headers_helper`: `%COMSPEC% /Q /D /C "<command>"` (cmd.exe when COMSPEC is unset), 10
@@ -18,14 +19,15 @@
 // Paths under the person's home are written as %USERPROFILE%\…: cmd reads a .cmd file in the console's code page, not
 // UTF-8 (a home like C:\Users\José would be misread), and a command line has no way to keep a % in a name as it is. A
 // variable's value is never read again for % or quotes, so whatever the home's name holds is safe that way.
-import { stat } from 'node:fs/promises'
+import { rm, rmdir, stat } from 'node:fs/promises'
 import { win32 } from 'node:path'
 import { type AppId, DEFAULT_APP } from './apps/ids.ts'
 import { DEFAULT_ORIGIN } from './args.ts'
 import { configDir, PERMISSION_FOLDER, readText, writeWhole } from './files.ts'
+import { originArgs } from './hooks.ts'
 import type { Installed } from './install.ts'
 import type { Io } from './io.ts'
-import { DEFAULT_PATHEXT, pathFor } from './platform.ts'
+import { DEFAULT_PATHEXT, hostPath, pathFor } from './platform.ts'
 import { checkOutcome, HELPER, type HelperCheck } from './remote.ts'
 import { SHIM } from './shim.ts'
 import { VERSION } from './version.ts'
@@ -210,6 +212,37 @@ export async function writeCmdLauncher(
 }
 
 /**
+ * Writes every launcher Codex runs on Windows (0.47.0, init): the sign-in helper and the hooks' shim, each rewritten when
+ * it isn't exactly what this version writes (a broken or older one is repaired), with the Node the hooks should run
+ * (install.ts's windowsHookNode: the PATH entry that leads to the running one). `changed`: whether either was written;
+ * `why` says what couldn't be, and nothing is then.
+ */
+export async function writeWindowsLaunchers(
+  io: Pick<Io, 'env' | 'home'>,
+  run: Pick<Installed, 'node' | 'script'>,
+): Promise<{ ok: true; changed: boolean } | { ok: false; why: string }> {
+  const launchers = windowsLaunchers(io, run)
+  for (const { text } of launchers) if (!text.ok) return text
+  let changed = false
+  for (const { path, text } of launchers)
+    changed =
+      (await writeCmdLauncher(hostPath(path), (text as { text: string }).text)).changed || changed
+  return { ok: true, changed }
+}
+
+/** Removes the launchers (uninstall, once no app is left set up). True when there were any. */
+export async function removeWindowsLaunchers(io: Pick<Io, 'env' | 'home'>): Promise<boolean> {
+  const paths = windowsPaths(io)
+  let there = false
+  for (const path of [paths.helper, paths.shim]) {
+    there = (await isFile(hostPath(path))) || there
+    await rm(hostPath(path), { force: true })
+  }
+  await rmdir(hostPath(paths.bin)).catch(() => {})
+  return there
+}
+
+/**
  * What Codex's `http_headers_helper` runs on Windows, which Codex hands to `%COMSPEC% /Q /D /C "<it>"` (cmd takes the
  * outer quotes off): the .cmd launcher, quoted, `--app` for an app but Claude Code, `--origin` off production.
  */
@@ -256,6 +289,38 @@ export function windowsHookLine(
   return { ok: true, text: `& ${powershellWord(shim)} ${sub} --app ${app}${flag}; exit 0` }
 }
 
+/** A Codex hook as init writes it on Windows: what Codex runs there, and what it would run anywhere else. */
+export interface WindowsHook {
+  command: string
+  commandWindows: string
+}
+
+/**
+ * A Codex hook's definition written on Windows (0.47.0). Codex on Windows runs a handler's `commandWindows` in place of
+ * its `command`, and trusts it by that line alone (hooks/src/engine/discovery.rs at rust-v0.178.0: `command_windows
+ * .unwrap_or(command)` under `cfg!(windows)`, the hashed handler then has `command_windows: None`), so `commandWindows`
+ * is windowsHookLine's. `command` is only for a Codex elsewhere that reads the same hooks.json (WSL with CODEX_HOME on
+ * this folder): the sh shim at its usual place under that computer's own home, `|| true`, so it does nothing there
+ * unless Pending You is set up there too, and never blocks. sh would read the PowerShell line as a syntax error (exit 2,
+ * which blocks a prompt).
+ */
+export function windowsHook(
+  io: Pick<Io, 'env' | 'home'>,
+  origin: string,
+  app: AppId,
+  sub: string,
+): { ok: true; hook: WindowsHook } | { ok: false; why: string } {
+  const line = windowsHookLine(io, origin, app, sub)
+  if (!line.ok) return line
+  return {
+    ok: true,
+    hook: {
+      command: `"$HOME/.config/pendingyou/bin/pendingyou-hook" ${sub} --app ${app}${originArgs(origin)} || true`,
+      commandWindows: line.text,
+    },
+  }
+}
+
 /** Windows' own folders, as bare a PATH as a program can be given there (the sh check's /usr/bin:/bin). */
 export const windowsBarePath = (env: Io['env']) => {
   const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows'
@@ -278,7 +343,7 @@ export async function checkWindowsHelper(
   io: Pick<Io, 'env' | 'home' | 'run'>,
   origin: string,
   app: AppId = DEFAULT_APP,
-  exists: (path: string) => Promise<boolean> = isFile,
+  exists: (path: string) => Promise<boolean> = (path) => isFile(hostPath(path)),
 ): Promise<HelperCheck> {
   const path = windowsPaths(io).helper
   if (!(await exists(path))) return { ok: false, why: `${path} is gone` }

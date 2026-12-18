@@ -22,6 +22,11 @@ export interface Detected {
   command?: string
   /** Where it was found, when that isn't PATH, as init names it: "the Codex app's". */
   from?: string
+  /**
+   * Found, but init can't set it up, and why, in a sentence (0.47.0: on Windows, only npm's codex.cmd): init says it and
+   * leaves the app out, as it does one too old.
+   */
+  unusable?: string
 }
 
 /** What every app is told: the Pending You it's for, and how init was asked to run. */
@@ -141,6 +146,11 @@ export interface Prepared {
    * launcher and hands `install` its command (`InstallContext.bridge`).
    */
   bridged?: boolean
+  /**
+   * On Windows (0.47.0, Codex): its MCP server's helper and its hooks run the .cmd launchers (windows.ts), which init
+   * writes, and `InstallContext.helper` is cmd's line for the helper.
+   */
+  cmdLaunchers?: boolean
   /** Sets it up: idempotent, each step reported as it's done. Runs after the sign-in. */
   install(ctx: InstallContext): Promise<Step[]>
   /**

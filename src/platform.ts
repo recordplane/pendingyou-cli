@@ -1,5 +1,6 @@
-// Which computer the command line is setting up, for the parts that differ on Windows (windows.ts): its path rules and
-// how it finds a program on PATH. A leaf module: it imports nothing of the command line's own.
+// Which computer the command line is setting up, for the parts that differ on Windows (windows.ts): its path rules, how
+// it finds a program on PATH, and where a Windows path is on this computer's own disk. A leaf module: it imports nothing
+// of the command line's own.
 import { posix, win32 } from 'node:path'
 import type { Io } from './io.ts'
 
@@ -9,6 +10,14 @@ import type { Io } from './io.ts'
  */
 export const pathFor = (io: Partial<Pick<Io, 'platform'>>) =>
   io.platform === 'win32' ? win32 : posix
+
+/**
+ * A Windows path as this computer's own file calls take it (0.47.0): as it is on Windows. Anywhere else the only way to
+ * have one is a test that says `win32` over a POSIX home (`\tmp\x\.config\…`, path.win32's spelling of `/tmp/x/.config`),
+ * and its slashes come back.
+ */
+export const hostPath = (path: string) =>
+  process.platform === 'win32' ? path : path.replaceAll('\\', '/')
 
 /** What Windows runs a program by when PATHEXT doesn't say (its own default). */
 export const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD'

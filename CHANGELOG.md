@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.47.0 (2026-12-17)
+
+- **`init` sets Codex up on Windows.** Until now `init` skipped Codex there and sent you to the setup message, so its
+  hooks never ran: no Stop check, no card for a question Codex asked in its own question box. Now `npx -y
+  pendingyou@latest init` (in PowerShell or a Command Prompt) finds Codex's own `codex.exe`, on PATH or where OpenAI's
+  installer puts it (`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`), and signs it in for this computer exactly as on a
+  Mac. It writes two small launchers in `%USERPROFILE%\.config\pendingyou\bin` (`pendingyou-mcp-headers.cmd`, which
+  Codex runs for its sign-in, and `pendingyou-hook.cmd`, which its hooks run), the pendingyou server in Codex's
+  `config.toml`, the skill, and the session start, message, card, Stop, name and question-box hooks. Each hook carries
+  a `commandWindows` line for PowerShell, which Codex runs on Windows in place of its `command`. A Codex that's only
+  npm's `codex.cmd` isn't set up: `init` says so and how to install Codex's own.
+- **Trust the hooks once**, in Codex's `/hooks`, as anywhere. `status` reads their trust as Codex keeps it on Windows.
+- **Not on Windows yet:** a thread woken when you answer (it hears your answer with your next message there), which
+  sessions are open, and a card when Codex waits for your OK. `status` says so, a line each, and on Windows a
+  session's setup reports `hears` “while-working” and asks you to say “done” after answering its test question.
+- **Codex's question box on a card works on Windows too.** The hook starts the same detached worker there: Codex keeps
+  a hook's detached children once the hook exits in time.
+- macOS and Linux write exactly what 0.46.0 wrote.
+
 ## 0.46.0 (2026-12-17)
 
 - **A card when Codex asks you through its own question box.** Codex can ask with a built-in tool of its own

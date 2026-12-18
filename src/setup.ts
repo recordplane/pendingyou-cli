@@ -77,13 +77,15 @@ export function setupOf(heard: unknown): SetupState | null {
  * a setup another session finished meanwhile; a setup that has reported already says app.setUp is true, so its line
  * leaves that out. The Claude Code wake mod's setup turn says the same (packages/claude-plugin's setupPrompt).
  */
-export function setupCalls(app: AppId, stopFirst: boolean): string {
+export function setupCalls(app: AppId, stopFirst: boolean, wakes = true): string {
   // Antigravity (2026-11-19): only the hold its agent starts wakes an idle conversation (the plugin's rules say how).
-  const third =
-    app === 'antigravity'
+  // Nothing wakes it (0.47.0: Codex on Windows): it hears the answer with the person's next message.
+  const third = !wakes
+    ? '3. post_request a short test question in that testAreaId, tell your person to answer it in Pending You and then say “done” here, and end your turn: nothing wakes you here yet.'
+    : app === 'antigravity'
       ? '3. post_request a short test question in that testAreaId, start its hold in the background as your rules say (npx -y pendingyou hold with its requestId), tell your person it’s on its way, and end your turn: the hold wakes you when they answer, so don’t ask them to type anything.'
       : '3. post_request a short test question in that testAreaId, tell your person it’s on its way, and end your turn: you’re woken when they answer, so don’t ask them to type anything.'
-  return `Three calls, nothing to install or approve: 1. whoami with your name.${stopFirst ? ' If it says app.setUp is true, another session did this: stop.' : ''} 2. report_setup with source ${app}, your name, skillSaved true, hears instant, and skillVersion set to whoami’s skill.latest. Its answer has a testAreaId. ${third}`
+  return `Three calls, nothing to install or approve: 1. whoami with your name.${stopFirst ? ' If it says app.setUp is true, another session did this: stop.' : ''} 2. report_setup with source ${app}, your name, skillSaved true, hears ${wakes ? 'instant' : 'while-working'}, and skillVersion set to whoami’s skill.latest. Its answer has a testAreaId. ${third}`
 }
 
 /**
@@ -93,7 +95,12 @@ export function setupCalls(app: AppId, stopFirst: boolean): string {
  * test question isn’t sent yet" on every start after each init, and one told its person Pending You needed setting up
  * (2026-11-17). One that reported and has posted nothing still is: that line is its only nudge.
  */
-export function setupLine(app: AppId, heard: HeardFor, setup: SetupState): string | null {
+export function setupLine(
+  app: AppId,
+  heard: HeardFor,
+  setup: SetupState,
+  wakes = true,
+): string | null {
   if (setup.verified) return null
   const title = connectionTitle(heard)
   if (setup.test?.turn === 'agent') {
@@ -106,8 +113,8 @@ export function setupLine(app: AppId, heard: HeardFor, setup: SetupState): strin
   }
   if (setup.test || setup.used) return null
   if (setup.reported)
-    return `Pending You: ${title} is connected, but setup’s test question isn’t sent yet. ${setupCalls(app, false)}`
-  return `Pending You: ${title} is connected, but its setup isn’t finished. ${setupCalls(app, true)}`
+    return `Pending You: ${title} is connected, but setup’s test question isn’t sent yet. ${setupCalls(app, false, wakes)}`
+  return `Pending You: ${title} is connected, but its setup isn’t finished. ${setupCalls(app, true, wakes)}`
 }
 
 /**
@@ -124,6 +131,8 @@ export async function setupReminder(
     source: string | null
     since: string | null
     heard: unknown
+    /** Whether something wakes the app's sessions when an answer comes (0.47.0: not Codex on Windows). */
+    wakes?: boolean
   },
 ): Promise<string | null> {
   try {
@@ -136,7 +145,7 @@ export async function setupReminder(
     if (typeof heard?.name !== 'string') return null
     const setup = setupOf(heard)
     if (!setup) return null
-    const line = setupLine(app, heard as HeardFor, setup)
+    const line = setupLine(app, heard as HeardFor, setup, options.wakes ?? true)
     if (!line) return null
     if ((await remindedTimes(io, origin, app, since)) >= REMIND_TIMES) return null
     const last = STARTS_TURN.has(app) ? await remindedAt(io, origin, app, since) : null

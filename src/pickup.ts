@@ -537,6 +537,8 @@ export async function pickup(
         source: input.source,
         since: await setupSince(io, app),
         heard: body.for,
+        // Codex on Windows (0.47.0): nothing wakes a thread there yet.
+        wakes: !(app === 'codex' && io.platform === 'win32'),
       })
     if (!Array.isArray(body.requests)) return 0
     const fresh: Heard[] = []

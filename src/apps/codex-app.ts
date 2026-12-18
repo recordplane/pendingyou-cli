@@ -8,7 +8,7 @@
 import { stat } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
 import type { Io } from '../io.ts'
-import { pathExts, windowsPathDirs } from '../platform.ts'
+import { hostPath, pathExts, windowsPathDirs } from '../platform.ts'
 
 /** The app's names: the ChatGPT desktop app that carries Codex, and Codex's own, should it ship as that. */
 const APP_NAMES = ['ChatGPT.app', 'Codex.app']
@@ -86,15 +86,15 @@ export type WindowsCodex =
   | { found: 'script'; path: string }
 
 const isFile = (path: string) =>
-  stat(path).then(
+  stat(hostPath(path)).then(
     (info) => info.isFile(),
     () => false,
   )
 
 /**
- * findCodex for Windows (not used by init yet: windows.ts): the first real program named codex on PATH (PATH split on
- * `;`, each of PATHEXT's extensions; `.com` or `.exe`) that answers `--version`, else the standalone installer's, run
- * only by its full path. A `.cmd` or `.bat` is never run (cmd would read every argument, and `codex queue` carries a
+ * findCodex for Windows (0.47.0: Codex's detect, status and trust steps): the first real program named codex on PATH
+ * (PATH split on `;`, each of PATHEXT's extensions; `.com` or `.exe`) that answers `--version`, else the standalone
+ * installer's, run only by its full path. A `.cmd` or `.bat` is never run (cmd would read every argument, and `codex queue` carries a
  * card's words): when one is all there is, it says so. Null when there's no codex at all. `exists`: whether a file is
  * there (a test's own, for Windows paths).
  */

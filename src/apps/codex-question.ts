@@ -56,7 +56,19 @@
 //     (answeredHere; a Pending You wake isn't theirs); an earlier turn's blocking one still up is withdrawn.
 //   - SessionEnd (presence.ts): a blocking question still up is withdrawn.
 //
-// Only with this computer's own connection for Codex (as permission cards). Not on Windows. Content never goes to a log.
+// Only with this computer's own connection for Codex (as permission cards). Content never goes to a log.
+//
+// On Windows too (0.47.0), the same way: the hook starts the worker detached, and it outlives the hook there. Codex
+// runs each hook in a Job Object made with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// (utils/pty/src/win/job.rs at rust-v0.178.0, `JobObject::create`), but once a hook exits within its timeout Codex
+// calls `preserve_descendants()` ("Successfully completed hooks may intentionally leave detached helpers running",
+// hooks/src/engine/command_runner.rs), which sets the job's limits to BREAKAWAY_OK alone and makes `terminate` do
+// nothing, so closing the job's handle kills nothing. Only a hook that times out (or fails to be waited on) has its job
+// terminated, children and all; ours ends within 3 seconds (main.ts). Node's `detached: true` (io.background) starts
+// the worker with DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP and no CREATE_BREAKAWAY_FROM_JOB (deps/uv/src/win/
+// process.c in Node v26.9.0), so it stays in Codex's job, which no longer kills; `stdio: 'ignore'` gives it NUL, and
+// Node makes its own std handles uninheritable as it starts (uv_disable_stdio_inheritance, src/node.cc), so the worker
+// holds none of the hook's pipes open and Codex's wait for the hook's output ends when the hook does.
 
 import { createHash, randomBytes } from 'node:crypto'
 import { readdir, rm, stat } from 'node:fs/promises'
@@ -362,7 +374,7 @@ function startWorker(io: Io, origin: string, thread: string, worker: string): vo
 
 /** Whether this computer's sign-in for Codex can post a card: its own connection (as permission cards need). */
 const canPost = async (io: Io, origin: string) =>
-  io.platform !== 'win32' && (await readCredential(io, origin, 'codex'))?.kind === 'connection'
+  (await readCredential(io, origin, 'codex'))?.kind === 'connection'
 
 /**
  * `pendingyou question --app codex`: Codex's PreToolUse hook on its question tools. Writes the question down and
@@ -484,7 +496,7 @@ export function unanswered(response: unknown): boolean {
 export async function questionDone(io: Io, options: { origin: string }): Promise<number> {
   try {
     const call = hookInput(await io.readStdin(1000, STDIN_MAX))
-    if (!call || call.tool === ASYNC_TOOL || io.platform === 'win32') return 0
+    if (!call || call.tool === ASYNC_TOOL) return 0
     const how = unanswered(call.response) ? 'released' : 'answered'
     await settle(io, options.origin, call.thread, (ask) => (ask.id === call.id ? how : null))
     return 0
@@ -504,7 +516,7 @@ export async function settleQuestions(
 ): Promise<void> {
   try {
     const { thread, turn } = options
-    if (!thread || !THREAD.test(thread) || io.platform === 'win32') return
+    if (!thread || !THREAD.test(thread)) return
     if (!(await stat(pathOf(io, thread)).catch(() => null))) return
     const theirs = options.prompt !== null && ownWords(options.prompt) !== null
     await settle(io, options.origin, thread, (ask) => {
@@ -526,7 +538,7 @@ export async function questionsEnded(
 ): Promise<void> {
   try {
     const { thread, turn } = options
-    if (!thread || !THREAD.test(thread) || io.platform === 'win32') return
+    if (!thread || !THREAD.test(thread)) return
     if (!(await stat(pathOf(io, thread)).catch(() => null))) return
     await settle(io, options.origin, thread, (ask) =>
       !ask.async && (turn === null || ask.turn === turn) ? 'withdrawn' : null,
