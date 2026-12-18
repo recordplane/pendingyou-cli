@@ -35,10 +35,18 @@
 //
 // So:
 // - `pendingyou question --app codex`, the PreToolUse hook (matched to `^request_user_input(_async)?$`), prints
-//   nothing, ever, and makes no request: unless this turn already asked the same question on a card of its own (a
-//   post_request whose title or a question's title nearly matches: confirm.ts's `onCard`), it writes the question down
-//   (~/.config/pendingyou/codex-questions/<thread>.json, 0600, its words only until its card is up) and starts the
-//   thread's worker, detached.
+//   nothing, ever, and makes no request: unless this turn already asked the same question on a card of its own, it
+//   writes the question down (~/.config/pendingyou/codex-questions/<thread>.json, 0600, its words only until its card is
+//   up, then (0.47.1) its options as label hashes only, until it settles) and starts the thread's worker, detached. A card of the turn's own asks it (`pair`) when its title or a
+//   question's title nearly matches (confirm.ts's `onCard`), or (0.47.1, whatever its words) when the model posted it
+//   with `askedFirst` within QUESTION_PAIR_MS of the call, it asks something (decide or approve), it has the question's
+//   options (`fits`: every telling label equal, compared as hashes) and no earlier call of the turn took it: on 2026-12-18 a Windows PC got two cards for one
+//   question, the model's own and this hook's, 6 seconds apart, worded differently. When unsure, two cards (review of
+//   #767): never none for a box question, and never a cancel of a model's card the box didn't take whole.
+// - The other order (0.47.1, `questionTwin`): the model's `askedFirst` card with the same options comes after this
+//   hook's card is up.
+//   The model's is kept and settled with the question; the hook's is withdrawn as a second card, as a settle withdraws
+//   one.
 // - `pendingyou question-card --session <thread> --worker <id>`, the thread's one worker: after QUESTION_GRACE_MS (one
 //   answered sooner gets no card, and the model's own card posted alongside is seen), it posts the card through this
 //   computer's sign-in for Codex, under the name the thread went by on Pending You (else "Codex"), in the area its
@@ -84,10 +92,14 @@ import { areaFor, computerOf, nameOf, type SessionState, TITLE_MAX } from '../pe
 import { BLANK, maskSecrets, shortPath } from '../redact.ts'
 import {
   forgetCard,
+  hookLockWait,
+  labelKeys,
   noteTurnCard,
+  pairTurnPosts,
   rememberCard,
   THREAD,
   type TurnPost,
+  TWIN_LOCK_MS,
   turnRecord,
 } from './codex-wake.ts'
 import { APP_NAMES } from './ids.ts'
@@ -108,6 +120,20 @@ export const QUESTION_FOLDER = 'codex-questions'
  * anyway (askedFirst), so the wait costs nothing they'd notice.
  */
 export const QUESTION_GRACE_MS = 2000
+/**
+ * How near a question call a card the model posted with `askedFirst` must be to stand for it whatever its words
+ * (0.47.1): the guide has the model post it just before the call (4 seconds before, on the PC where two cards were
+ * seen). An `askedFirst` card from further back in the turn is taken for a different question asked in the conversation,
+ * and the call gets a card of its own.
+ */
+export const QUESTION_PAIR_MS = 60_000
+/**
+ * How long the question hook's pairing (0.47.1, new) waits for the threads' record's lock, at most, and never past
+ * what its 3-second deadline leaves (hookLockWait): busy past it, nothing is paired and the hook posts its own card (a
+ * second card rather than none; the worker tries the pairing again before it posts). Its questions file is written as
+ * in 0.47.0, waiting until the deadline.
+ */
+const HOOK_LOCK_MS = 1000
 /** What a turn's record holds for a card this hook put up, once it's up: the Stop check reads its words. */
 export const MARK = 'pendingyou-codex-question '
 /** The most questions a card holds (the server's MAX_QUESTIONS), and options a question has (post_request's 5). */
@@ -137,8 +163,9 @@ const WAITING = new Set(['pending', 'snoozed'])
 /**
  * How long after what settles a card (its answer in Codex, Stop, the next message, SessionEnd) the worker waits before
  * it cancels it: the person's longest undo time (20 seconds) and a margin. An answer still inside its undo time reads as
- * `pending` to get_request while Pending You would already take a cancel on it, and cancel_request has no version to
- * check, so only once every answer given before the settle is visible can a card be told apart from an answered one.
+ * `pending` to get_request. Since #764 (production since #765) Pending You refuses a cancel while an answer is in its
+ * undo time (`answer_on_its_way`) and takes `expectedVersion`, which every cancel here sends (the version first read);
+ * the wait stays, so a card is read as answered, not only refused, and a Pending You without those rules is safe too.
  */
 export const SETTLE_WAIT_MS = 25_000
 
@@ -167,6 +194,19 @@ interface Ask {
   card?: { requestId: string; name: string }
   /** The model's own cards for it, posted in the same turn: answered in Codex, they're settled too. */
   theirs?: { requestId: string; name: string }[]
+  /**
+   * 0.47.1, while its card is up and it's open: each question on its card, its options as label hashes (labelKeys,
+   * never their words), so a card the model posts after it can be told for which question it is. Gone once it
+   * settles.
+   */
+  fit?: string[][]
+  /** Which of its card's questions (by place) a card the model posted after it stands for (0.47.1). */
+  covered?: boolean[]
+  /**
+   * Its card is a second one for a question the model put on its own card after it (0.47.1): withdrawn as settling is,
+   * read when marked (`read`, its version while it waited on the person) and again SETTLE_WAIT_MS after, at that version.
+   */
+  drop?: { at: number; read?: number }
   /**
    * Settle its card: answered in Codex, Codex stopped asking (closed without an answer), or (`released`) Codex stopped
    * waiting with no answer, so the card stays up, saying so.
@@ -236,15 +276,21 @@ async function load(io: Pick<Io, 'env' | 'home'>, thread: string): Promise<Quest
 async function change(
   io: Pick<Io, 'env' | 'home' | 'now' | 'sleep'>,
   thread: string,
-  edit: (state: QuestionState | null) => QuestionState | null,
+  edit: (state: QuestionState | null) => QuestionState | null | Promise<QuestionState | null>,
+  waitMs?: number,
 ): Promise<QuestionState | null> {
   const path = pathOf(io, thread)
-  return withLock(path, io, async () => {
-    const next = edit(await load(io, thread))
-    if (next) await writeWhole(path, `${JSON.stringify(next, null, 2)}\n`, { secret: true })
-    else await rm(path, { force: true })
-    return next
-  })
+  return withLock(
+    path,
+    io,
+    async () => {
+      const next = await edit(await load(io, thread))
+      if (next) await writeWhole(path, `${JSON.stringify(next, null, 2)}\n`, { secret: true })
+      else await rm(path, { force: true })
+      return next
+    },
+    waitMs,
+  )
 }
 
 /**
@@ -303,18 +349,150 @@ export function questionsOf(
   return { questions, secret, refused: false }
 }
 
-/** Whether one of this turn's own cards asks this question: its title, or one of its questions' titles. */
-const asksAlready = (question: Asked, post: TurnPost) =>
-  post.titles.some(
-    (title) =>
-      onCard(question.title, title) || title.trim().toLowerCase() === question.title.toLowerCase(),
-  )
+/** A box question's options as label hashes (labelKeys). */
+const keysOf = (question: Asked) => labelKeys(question.options.map((option) => option.label))
 
-/** The model's own cards in this turn for these questions, which can be settled with them. */
-const theirsFor = (questions: readonly Asked[], posts: readonly TurnPost[]) =>
-  posts
-    .filter((post) => post.requestId && questions.some((question) => asksAlready(question, post)))
-    .map((post) => ({ requestId: post.requestId as string, name: post.name ?? APP_NAMES.codex }))
+/** Whether a question's words nearly match a title (confirm.ts's `onCard`) or are the same. */
+const sameWords = (question: Asked, title: string) =>
+  onCard(question.title, title) || title.trim().toLowerCase() === question.title.toLowerCase()
+
+type Theirs = NonNullable<Ask['theirs']>
+type Up = TurnPost & { requestId: string }
+
+/** A card of the turn's own that is up (Pending You gave it an id): one refused stands for no question. */
+const up = (post: TurnPost): post is Up =>
+  typeof post.requestId === 'string' && post.requestId.startsWith('req_')
+
+/** One of the model's cards, as an ask keeps it to settle. */
+const cardOf = (post: Up) => ({ requestId: post.requestId, name: post.name ?? APP_NAMES.codex })
+
+/**
+ * The questions a card of the turn's own asks, each its title and its options as label hashes (labelKeys): a grouped
+ * card's, each of its `questions`; any other, the card itself. A record from before 0.47.1 has none.
+ */
+function cardQuestions(post: TurnPost): { title: string; keys: string[] }[] {
+  const labels = Array.isArray(post.labels) ? post.labels : []
+  if (post.kind === 'group' || (post.kind === undefined && post.titles.length > 1)) {
+    const titles = post.titles.slice(post.kind === 'group' ? -labels.length || 1 : 1)
+    return titles.map((title, index) => ({ title, keys: labels[index] ?? [] }))
+  }
+  return [{ title: post.titles[0] ?? '', keys: labels[0] ?? [] }]
+}
+
+/** The intents of a card that asks the person a question (a whitelist): only these pair without words. */
+const ASKS = new Set(['decide', 'approve'])
+
+/**
+ * Whether a card of the turn's own may stand for a question asked in the box `at`, whatever its words (0.47.1): up,
+ * posted with `askedFirst` (the model saying it asks this in the conversation too: the guide's word for the question
+ * box), asking a question (decide or approve, as posted or worked out from its kind), and posted within
+ * QUESTION_PAIR_MS of the call. Its options must be the box question's too (fits), each question paired once.
+ */
+const pairable = (post: TurnPost, at: number): post is Up =>
+  up(post) &&
+  post.askedFirst === true &&
+  typeof post.intent === 'string' &&
+  ASKS.has(post.intent) &&
+  typeof post.at === 'number' &&
+  Math.abs(post.at - at) <= QUESTION_PAIR_MS
+
+/**
+ * Whether a card's question has the box question's options (0.47.1), as label hashes (labelKeys: normalised, generic
+ * ones left out on both sides): the same set of telling labels, at least two. A card with a telling option more asks
+ * something else ("Which services should I restart?", API, Web, Worker, Scheduler, against "Which service gets the env
+ * var first?", API, Web); one whose only extra is generic ("Not sure") asks the same. Equal labels only: no
+ * containment, no share. Anything else pairs by words only.
+ */
+const fits = (box: readonly string[], card: readonly string[]) =>
+  box.length >= 2 &&
+  new Set(card).size === new Set(box).size &&
+  box.every((key) => card.includes(key))
+
+/** fits, from the labels themselves. */
+export const optionsFit = (box: readonly string[], card: readonly string[]) =>
+  fits(labelKeys(box), labelKeys(card))
+
+/** Cards to settle, each once. */
+const merged = (...lists: Theirs[]): Theirs => {
+  const all: Theirs = []
+  for (const card of lists.flat())
+    if (!all.some((known) => known.requestId === card.requestId)) all.push(card)
+  return all
+}
+
+/** Pairs a card's question with a call, by place. */
+function mark(post: TurnPost, index: number, call: string): void {
+  const paired = Array.isArray(post.paired) ? [...post.paired] : []
+  while (paired.length <= index) paired.push(null)
+  paired[index] = call
+  post.paired = paired
+}
+
+/** The call a card's question is paired with, or null. */
+const pairedTo = (post: TurnPost, index: number) =>
+  Array.isArray(post.paired) ? (post.paired[index] ?? null) : null
+
+/** Whether every question a card asks is paired with this call: only then is it settled with the call's question. */
+const wholeFor = (post: TurnPost, call: string) =>
+  cardQuestions(post).every((_, index) => pairedTo(post, index) === call)
+
+/**
+ * Which of a question call's questions this turn's own cards already ask (0.47.1), marking each card's question it
+ * pairs (`posts` is the turn's record, under its lock: pairTurnPosts). Each question in turn: first by words, a card's
+ * question whose title nearly matches (confirm.ts's `onCard`) or is the same; else by `askedFirst`, a pairable card's
+ * question not yet paired with the same options (fits), the oldest card first (so cards posted for Q1 then Q2 go to Q1
+ * then Q2). `fresh`: the questions no card asks, for the hook's own card. `theirs`: the model's cards
+ * all of whose questions this call took, settled with it; a card only partly this call's is left to the model.
+ */
+function pair(
+  questions: readonly Asked[],
+  call: { id: string; at: number },
+  posts: TurnPost[],
+): { fresh: Asked[]; theirs: Theirs } {
+  const slots = posts
+    .filter(up)
+    .flatMap((post) => cardQuestions(post).map((question, index) => ({ post, index, ...question })))
+  const touched: Up[] = []
+  const fresh = questions.filter((question) => {
+    const byWords = slots.filter((slot) => sameWords(question, slot.title))
+    for (const slot of byWords) {
+      if (pairedTo(slot.post, slot.index) === null) mark(slot.post, slot.index, call.id)
+      if (!touched.includes(slot.post)) touched.push(slot.post)
+    }
+    if (byWords.length) return false
+    const box = keysOf(question)
+    const [first] = slots
+      .filter(
+        (slot) =>
+          pairedTo(slot.post, slot.index) === null &&
+          pairable(slot.post, call.at) &&
+          fits(box, slot.keys),
+      )
+      .sort((a, b) => (a.post.at ?? 0) - (b.post.at ?? 0) || a.index - b.index)
+    if (!first) return true
+    mark(first.post, first.index, call.id)
+    if (!touched.includes(first.post)) touched.push(first.post)
+    return false
+  })
+  return { fresh, theirs: touched.filter((post) => wholeFor(post, call.id)).map(cardOf) }
+}
+
+/**
+ * pair, under the turn's lock; the lock busy past `waitMs`, or the record unreadable, every question is fresh: a second
+ * card rather than none.
+ */
+async function pairCall(
+  io: Io,
+  turn: string,
+  questions: readonly Asked[],
+  call: { id: string; at: number },
+  waitMs?: number,
+): Promise<{ fresh: Asked[]; theirs: Theirs }> {
+  const paired = await pairTurnPosts(io, turn, (posts) => pair(questions, call, posts), {
+    ...(waitMs !== undefined ? { waitMs } : {}),
+  }).catch(() => null)
+  return paired ?? { fresh: [...questions], theirs: [] }
+}
 
 /** The hook's input: Codex's PreToolUse or PostToolUse stdin, read as far as this needs. */
 function hookInput(raw: string): {
@@ -389,42 +567,52 @@ export async function questionHook(io: Io, options: { origin: string }): Promise
     if (!call || call.subagent || !(await canPost(io, options.origin))) return 0
     const { questions, secret, refused } = questionsOf(call.tool, call.input)
     if (refused || questions.length === 0) return 0
-    // The cards this turn posted itself (post_request: their titles and their questions' titles).
+    const now = io.now()
+    // The cards this turn posted itself (post_request: their titles and their questions' titles, and since 0.47.1
+    // whether each was asked in the conversation too): by words, or by askedFirst whatever the words (pair).
     const posts = (await turnRecord(io, call.turn).catch(() => null))?.posts ?? []
-    const fresh = questions.filter((question) => !posts.some((post) => asksAlready(question, post)))
-    const theirs = theirsFor(
-      questions.filter((question) => !fresh.includes(question)),
-      posts,
-    )
+    const { fresh, theirs } = posts.some(up)
+      ? await pairCall(
+          io,
+          call.turn,
+          questions,
+          { id: call.id, at: now },
+          Math.min(HOOK_LOCK_MS, hookLockWait(io, 1500)),
+        )
+      : { fresh: questions, theirs: [] }
     // Nothing new, and no card of the model's to settle after: nothing to write down.
     if (fresh.length === 0 && theirs.length === 0) return 0
-    const now = io.now()
     let worker: string | null = null
-    await change(io, call.thread, (before) => {
-      const state: QuestionState = before ?? {
-        version: 1,
-        origin: options.origin,
-        thread: call.thread,
-        asks: [],
-      }
-      state.origin = options.origin
-      const more = Math.max(0, fresh.length - MAX_QUESTIONS) + (fresh.length ? secret : 0)
-      state.asks = [
-        ...state.asks.filter((ask) => ask.id !== call.id && now - ask.at < KEEP_MS),
-        {
-          id: call.id,
-          turn: call.turn,
-          async: call.tool === ASYNC_TOOL,
-          at: now,
-          cwd: call.cwd || io.cwd,
-          ...(fresh.length ? { questions: fresh.slice(0, MAX_QUESTIONS) } : {}),
-          ...(more ? { more } : {}),
-          ...(theirs.length ? { theirs } : {}),
-        },
-      ].slice(-MAX_ASKS)
-      if (fresh.length) worker = claim(state, now)
-      return state
-    })
+    await change(
+      io,
+      call.thread,
+      (before) => {
+        const state: QuestionState = before ?? {
+          version: 1,
+          origin: options.origin,
+          thread: call.thread,
+          asks: [],
+        }
+        state.origin = options.origin
+        const more = Math.max(0, fresh.length - MAX_QUESTIONS) + (fresh.length ? secret : 0)
+        state.asks = [
+          ...state.asks.filter((ask) => ask.id !== call.id && now - ask.at < KEEP_MS),
+          {
+            id: call.id,
+            turn: call.turn,
+            async: call.tool === ASYNC_TOOL,
+            at: now,
+            cwd: call.cwd || io.cwd,
+            ...(fresh.length ? { questions: fresh.slice(0, MAX_QUESTIONS) } : {}),
+            ...(more ? { more } : {}),
+            ...(theirs.length ? { theirs } : {}),
+          },
+        ].slice(-MAX_ASKS)
+        if (fresh.length) worker = claim(state, now)
+        return state
+      },
+      // As 0.47.0 waited: until the hook's own deadline (the question written down is its card).
+    )
     // The turn isn't marked as having posted until the card is up (the worker does): cut off here, the Stop check still
     // catches the question.
     if (worker) startWorker(io, options.origin, call.thread, worker)
@@ -452,7 +640,9 @@ async function settle(
       if (settled === 'released' && !ask.card) return []
       // Never posted (answered within the grace, or given up) and nothing of the model's to settle: nothing to do.
       if (!ask.card && !ask.questions && !(settled === 'answered' && ask.theirs?.length)) return []
-      return [{ ...ask, settle: settled, settleAt: now }]
+      // Settling: what it kept to tell a later card of the model's for which question it is goes.
+      const { fit: _fit, covered: _covered, ...rest } = ask
+      return [{ ...rest, settle: settled, settleAt: now }]
     })
     // A settle still to do, and no worker alive (marked now, or one killed in its wait): a worker for it.
     if (state.asks.some((ask) => ask.settle)) worker = claim(state, now)
@@ -547,6 +737,99 @@ export async function questionsEnded(
 }
 
 /**
+ * The model posted its own card for a question after this hook's card for it went up (0.47.1; codex-wake.ts's
+ * `posted` calls it for a `post_request` with `askedFirst`, and the worker once its card is up): the other order of
+ * the guide's, as when `request_user_input_async` came back at once or both calls went out together. Each question of
+ * a pairable card of the model's in the turn (`pairable`: up, `askedFirst`, decide or approve, within QUESTION_PAIR_MS)
+ * not yet paired goes to the oldest open ask of the turn (its card up, not settling) with a question of the same
+ * options (fits, against the label hashes the ask keeps, `fit`); none has them, nothing happens. A model's
+ * card whose every question went to one ask is settled with that ask's question. Once the model's cards stand for every
+ * question on the hook's card, the hook's is withdrawn as a second card, the way a settle withdraws one (read now, again
+ * SETTLE_WAIT_MS later at the same version, only while `pending` or `snoozed`, with `expectedVersion`): one the person
+ * already answered stays, and so do both. The questions file's lock is held throughout, the turn's taken inside it, so
+ * an ask can't settle between the pairing and its record. Never throws.
+ */
+export async function questionTwin(
+  io: Io,
+  options: { origin: string; thread: string; turn: string },
+): Promise<void> {
+  try {
+    const { thread, turn } = options
+    if (!THREAD.test(thread)) return
+    if (!(await stat(pathOf(io, thread)).catch(() => null))) return
+    const now = io.now()
+    let worker: string | null = null
+    await change(
+      io,
+      thread,
+      async (state) => {
+        if (!state) return null
+        const open = state.asks
+          .filter(
+            (ask) =>
+              ask.turn === turn &&
+              ask.card &&
+              !ask.settle &&
+              !ask.failed &&
+              ask.fit?.length &&
+              ask.fit.some((_, slot) => !ask.covered?.[slot]),
+          )
+          .sort((a, b) => a.at - b.at)
+        if (open.length === 0) return state
+        const found = await pairTurnPosts(
+          io,
+          turn,
+          (posts) => {
+            const covered = new Map(
+              open.map((ask) => [
+                ask.id,
+                (ask.fit ?? []).map((_, slot) => ask.covered?.[slot] === true),
+              ]),
+            )
+            const cards = posts.filter(up).sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+            for (const post of cards)
+              cardQuestions(post).forEach((question, index) => {
+                if (pairedTo(post, index) !== null) return
+                let best: { ask: string; slot: number } | null = null
+                for (const ask of open) {
+                  if (best !== null || !pairable(post, ask.at)) continue
+                  const done = covered.get(ask.id) ?? []
+                  for (const [slot, keys] of (ask.fit ?? []).entries())
+                    if (best === null && !done[slot] && fits(keys, question.keys))
+                      best = { ask: ask.id, slot }
+                }
+                if (best === null) return
+                mark(post, index, best.ask)
+                const done = covered.get(best.ask)
+                if (done) done[best.slot] = true
+              })
+            return open.map((ask) => ({
+              id: ask.id,
+              covered: covered.get(ask.id) ?? [],
+              theirs: cards.filter((post) => wholeFor(post, ask.id)).map(cardOf),
+            }))
+          },
+          { waitMs: TWIN_LOCK_MS },
+        )
+        for (const each of found ?? []) {
+          const ask = state.asks.find((known) => known.id === each.id)
+          if (!ask) continue
+          ask.covered = each.covered
+          if (each.theirs.length) ask.theirs = merged(ask.theirs ?? [], each.theirs)
+          if (each.covered.length && each.covered.every(Boolean) && !ask.drop)
+            ask.drop = { at: now }
+        }
+        if (state.asks.some((ask) => ask.drop && ask.card && !ask.settle))
+          worker = claim(state, now)
+        return state
+      },
+      TWIN_LOCK_MS,
+    )
+    if (worker) startWorker(io, options.origin, thread, worker)
+  } catch {}
+}
+
+/**
  * Whether this turn has a question on its way to a card (the Stop check's): its card is up, or a worker that started is
  * posting it. A hook cut off before it started the worker, or a card given up, doesn't count.
  */
@@ -619,18 +902,13 @@ async function post(
   theirs?: Ask['theirs']
   area?: QuestionState['area']
   refused?: boolean
+  fit?: string[][]
 }> {
   // A card the model posted alongside, in the same turn (seen once its PostToolUse ran): those questions are its.
-  const posts = (await turnRecord(io, ask.turn).catch(() => null))?.posts ?? []
   const all = ask.questions ?? []
-  const questions = all.filter((question) => !posts.some((post) => asksAlready(question, post)))
-  const theirs = [
-    ...(ask.theirs ?? []),
-    ...theirsFor(
-      all.filter((question) => !questions.includes(question)),
-      posts,
-    ),
-  ]
+  const paired = await pairCall(io, ask.turn, all, { id: ask.id, at: ask.at })
+  const questions = paired.fresh
+  const theirs = merged(ask.theirs ?? [], paired.theirs)
   if (questions.length === 0) return { theirs }
   const session: SessionState = {
     version: 1,
@@ -696,6 +974,7 @@ async function post(
   }
   let requestId: string
   let shown = title
+  let shownPlain = false
   try {
     requestId = await posted(
       questions.length === 1 && first
@@ -714,6 +993,7 @@ async function post(
     if (!(error instanceof ToolRefused)) throw error
     // Refused for its shape: once more as a plain question to answer in words, the first question as its title.
     shown = cutUnits((first as Asked).title, TITLE_MAX)
+    shownPlain = true
     try {
       requestId = await posted(
         { kind: 'text', intent: 'tell', text: { placeholder: 'Your answer' } },
@@ -730,6 +1010,7 @@ async function post(
     title: shown,
     theirs,
     area: { id: areaId, cwd: ask.cwd },
+    fit: (shownPlain ? [first as Asked] : questions).map(keysOf),
   }
 }
 
@@ -761,20 +1042,25 @@ async function withdraw(
   client: McpClient,
   origin: string,
   card: { requestId: string; name: string },
-  how: 'answered' | 'withdrawn',
+  how: 'answered' | 'withdrawn' | 'duplicate',
   first: number,
 ): Promise<boolean> {
   if ((await waitingVersion(client, card)) !== first) return false
   const machine = await computerOf(io, origin, 'codex')
+  const reason = {
+    answered: `Answered in Codex on ${machine}.`,
+    withdrawn: `Codex on ${machine} stopped asking this without an answer.`,
+    duplicate: `Codex on ${machine} put this question on its own card too; answer it there.`,
+  }[how]
   try {
     await client.call('cancel_request', {
       requestId: card.requestId,
       name: card.name,
-      reason:
-        how === 'answered'
-          ? cutUnits(`Answered in Codex on ${machine}.`, 200)
-          : cutUnits(`Codex on ${machine} stopped asking this without an answer.`, 200),
+      reason: cutUnits(reason, 200),
       ...(how === 'answered' ? { answeredHere: true } : {}),
+      // The version first read (#764): moved since, Pending You refuses the cancel (version_conflict), and it always
+      // refuses one while an answer is in its undo time (answer_on_its_way). Either way the card is left.
+      expectedVersion: first,
     })
     return true
   } catch (error) {
@@ -836,7 +1122,7 @@ function next(
   state: QuestionState,
   now: number,
 ):
-  | { kind: 'read' | 'settle' | 'post'; ask: Ask }
+  | { kind: 'read' | 'settle' | 'post' | 'drop-read' | 'drop'; ask: Ask }
   | { kind: 'wait'; ms: number }
   | { kind: 'done' } {
   const settling = state.asks.filter((ask) => ask.settle)
@@ -845,6 +1131,13 @@ function next(
   const dueAt = (ask: Ask) => (ask.settleAt ?? 0) + SETTLE_WAIT_MS
   const settle = settling.find((ask) => dueAt(ask) <= now)
   if (settle) return { kind: 'settle', ask: settle }
+  // A second card for the model's own (0.47.1): read at once, withdrawn after the wait. A settle takes it over.
+  const dropping = state.asks.filter((ask) => ask.drop && ask.card && !ask.settle)
+  const dropAt = (ask: Ask) => (ask.drop?.at ?? 0) + SETTLE_WAIT_MS
+  const dropUnread = dropping.find((ask) => ask.drop?.read === undefined)
+  if (dropUnread) return { kind: 'drop-read', ask: dropUnread }
+  const drop = dropping.find((ask) => dropAt(ask) <= now)
+  if (drop) return { kind: 'drop', ask: drop }
   const posting = state.asks.filter(
     (ask) => ask.questions && !ask.card && !ask.failed && !ask.settle,
   )
@@ -853,6 +1146,7 @@ function next(
   const waits = [
     ...posting.map((ask) => ask.at + QUESTION_GRACE_MS - now),
     ...settling.map((ask) => dueAt(ask) - now),
+    ...dropping.map((ask) => dropAt(ask) - now),
   ]
   if (waits.length) return { kind: 'wait', ms: Math.min(...waits) }
   return { kind: 'done' }
@@ -923,6 +1217,8 @@ export async function questionWorker(
             if (made.said) mine.said = made.said
             if (made.refused) mine.failed = true
             if (made.theirs?.length) mine.theirs = made.theirs
+            // What a later card of the model's is fitted to, while it's open (0.47.1).
+            if (made.card && made.fit) mine.fit = made.fit
             if (made.area) now.area = made.area
             if (!mine.card && !mine.theirs?.length)
               now.asks = now.asks.filter((each) => each.id !== ask.id)
@@ -937,7 +1233,35 @@ export async function questionWorker(
               cwd: ask.cwd,
             })
             await noteTurnCard(io, ask.turn, `${MARK}${ask.id}\n${made.title ?? ''}`)
+            // The model's own card for it that came while this one was being posted (0.47.1): this one goes.
+            await questionTwin(io, { origin: state.origin, thread, turn: ask.turn })
           }
+        } else if (job.kind === 'drop-read') {
+          // Right after the model's own card came: still waiting on the person, and its version. Anything else (answered,
+          // handed on, closed) leaves both cards as they are.
+          const version = ask.card ? await waitingVersion(client, ask.card) : null
+          await record(io, thread, worker, (now) => {
+            const mine = now.asks.find((each) => each.id === ask.id)
+            if (!mine?.drop) return
+            if (version === null) delete mine.drop
+            else mine.drop = { ...mine.drop, read: version }
+          })
+        } else if (job.kind === 'drop') {
+          // Its wait is over: withdrawn only if it still waits on the person, unchanged since that first read.
+          const card = ask.card as NonNullable<Ask['card']>
+          const first = ask.drop?.read as number
+          const gone = await withdraw(io, client, state.origin, card, 'duplicate', first)
+          if (gone) await forgetCard(io, thread, card.requestId)
+          await record(io, thread, worker, (now) => {
+            const mine = now.asks.find((each) => each.id === ask.id)
+            if (!mine) return
+            delete mine.drop
+            if (gone && mine.card?.requestId === card.requestId) {
+              delete mine.card
+              delete mine.fit
+              delete mine.covered
+            }
+          })
         } else if (job.kind === 'read') {
           // Right after the settle: each card still waiting on the person, and its version. Released: changed at once
           // (a change, never a cancel, and only at the version it was read at).
@@ -994,6 +1318,13 @@ export async function questionWorker(
               now.asks = now.asks.map((each) =>
                 each.id === ask.id ? { ...each, failed: true, questions: undefined } : each,
               )
+            // A second card it couldn't withdraw stays up (the safe side); the question is still settled as before.
+            else if (job.kind === 'drop-read' || job.kind === 'drop')
+              now.asks = now.asks.map((each) => {
+                if (each.id !== ask.id) return each
+                const { drop: _, ...rest } = each
+                return rest
+              })
             else now.asks = now.asks.filter((each) => each.id !== ask.id)
           })
           continue

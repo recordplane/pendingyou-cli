@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.47.1 (2026-12-18)
+
+- **One card for a question Codex asks in its own question box, when the model put it on a card too.** When the
+  model posted its own Pending You card for the question (with `askedFirst`, as the guide says) and then asked it in
+  the question box in other words, the question hook didn't know the card for the question's and posted a second one
+  (seen on a Windows PC, the two cards 6 seconds apart). Now a card the model posted with `askedFirst` in the same turn,
+  within a minute of the question, stands for it whatever its words when it asks something (decide or approve) and it
+  has the question's options: the same set of options that say something, "(Recommended)", case and punctuation
+  aside, at least two (yes, no, first, left, a letter, a number, "Plan A", "Option 2", "Not sure" or "Something else"
+  don't count, so a card that only adds "Not sure" still pairs, and one with another real option doesn't). Cards posted for several questions go each to its own, the oldest first. A card that matches by its words
+  still counts as before. Anything else gets the hook's own card: two cards at worst, never none.
+- **The model's card is withdrawn with the question** (answered in Codex: `answeredHere`) only when the box took every
+  question on it; otherwise it's left for the model.
+- **The other order:** when the model's own card comes after the hook's card is up (an async question that came back
+  at once, or both calls together) with the same options, the hook's card is withdrawn as a second card, 25 seconds
+  later and only if it's still waiting on you at the version first read; one you already answered stays, and so do
+  both. Skipped when the card hook runs too near its 3-second deadline: both cards stay.
+- **Every cancel sends the version it read** (`expectedVersion`), so Pending You refuses it when the card moved or an
+  answer is in its undo time; the card is then left.
+- Options are compared as label hashes (a way to compare, not to hide them); the question box's words leave the hook's
+  questions file once its card is up. The card hook's own record waits for its lock as in 0.47.0: only the new checks
+  are bounded, so a busy moment never costs a card's wake.
+
 ## 0.47.0 (2026-12-17)
 
 - **`init` sets Codex up on Windows.** Until now `init` skipped Codex there and sent you to the setup message, so its

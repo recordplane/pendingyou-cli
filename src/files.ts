@@ -88,11 +88,15 @@ export async function isLocked(path: string): Promise<boolean> {
   )
 }
 
-/** Runs `work` while holding `<path>.lock`, so two processes (a hold and a hook) never write over each other. */
+/**
+ * Runs `work` while holding `<path>.lock`, so two processes (a hold and a hook) never write over each other. Waits for
+ * the lock at most `waitMs` (15 seconds unless said; 0.47.1: a hook bounds it well under its deadline), then throws.
+ */
 export async function withLock<T>(
   path: string,
   io: Pick<Io, 'now' | 'sleep'>,
   work: () => Promise<T>,
+  waitMs = 15_000,
 ): Promise<T> {
   const lock = `${path}.lock`
   await mkdir(dirname(lock), { recursive: true, mode: 0o700 })
@@ -111,7 +115,7 @@ export async function withLock<T>(
         await rm(lock, { recursive: true, force: true })
         continue
       }
-      if (io.now() - started > 15_000)
+      if (io.now() - started > waitMs)
         throw new PlainError('Another pendingyou command is busy. Try again.')
       await io.sleep(50 + Math.floor(Math.random() * 100))
     }

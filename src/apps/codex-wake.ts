@@ -51,12 +51,17 @@
 // `pendingyou named --app codex`, matched to those three tools (codex.ts), so the card hook's trusted definition stays
 // as it was; OpenCode's plugin and Pi's extension hand them to `posted` as they do the card tools.
 //
-// Ids, names, folders, titles and pane ids only, in ~/.config/pendingyou/<app>-threads.json: never an answer or a note.
+// In ~/.config/pendingyou/<app>-threads.json (0600): ids, names, folders, titles and pane ids, and each turn's record,
+// which already holds the words of each card call the turn made (`cards`, every string the call carried, for the Stop
+// check), for a day. Never an answer or a note. Since 0.47.1, for Codex's question hook, a turn's record also keeps each
+// post_request's options as label hashes (labelKeys: 16 hex characters of a SHA-256 of each normalised label): a way to
+// compare options without keeping another copy of their words, not a privacy measure (a short label can be guessed from
+// its hash; the record holds the card's words anyway).
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { getJson, SignInNeeded, Unavailable } from '../api.ts'
+import { getJson, HOOK_DEADLINE_MS, SignInNeeded, Unavailable } from '../api.ts'
 import { DEFAULT_ORIGIN } from '../args.ts'
 import { connectionMachine, readCredential } from '../credentials.ts'
 import { configDir, readJson, withLock, writeWhole } from '../files.ts'
@@ -196,7 +201,174 @@ export interface TurnPost {
   requestId?: string
   name?: string
   titles: string[]
+  /**
+   * 0.47.1, for Codex's question hook (codex-question.ts), which pairs a card posted with `askedFirst` with a question
+   * in its question box when they have the same options, whatever their words: whether it carried `askedFirst` (the model saying
+   * it asks this in the conversation too), when it was posted, its kind, its intent (as posted, else worked out from
+   * its kind as the domain's intentOf does), and its options as label hashes (labelKeys: no second copy of their words), one list
+   * per question it asks (a single card's own; a grouped card's, each question's, in the order of `titles` after its
+   * own title; at most MAX_QUESTIONS).
+   */
+  askedFirst?: boolean
+  at?: number
+  kind?: string
+  intent?: string
+  labels?: string[][]
+  /** The question call (its `tool_use_id`) each of its questions was paired with, once one was, by place. */
+  paired?: (string | null)[]
 }
+
+/**
+ * What a card of each kind most likely asks, for a card whose assistant didn't say: the domain's INTENT_OF_KIND
+ * (packages/domain/src/intent.ts; a test holds the two the same). The command line has no dependencies, so it's a copy.
+ */
+export const INTENT_OF_KIND: Readonly<Record<string, string>> = {
+  choice: 'decide',
+  multi: 'decide',
+  approve: 'approve',
+  review: 'approve',
+  action: 'do',
+  text: 'tell',
+  fyi: 'heads_up',
+  answer: 'heads_up',
+}
+
+/**
+ * What a post_request asks of the person, as the domain's intentOf works it out: its `intent`, else its kind's, and a
+ * grouped card's its questions' when they all ask the same, else decide. Undefined when it can't tell.
+ */
+export function intentOfCall(args: Record<string, unknown>): string | undefined {
+  if (typeof args.intent === 'string' && args.intent) return args.intent
+  if (Array.isArray(args.questions) && args.questions.length > 0) {
+    const asked = new Set(
+      args.questions.map((question) =>
+        isObject(question) && typeof question.kind === 'string'
+          ? INTENT_OF_KIND[question.kind]
+          : undefined,
+      ),
+    )
+    const [only] = asked
+    if (asked.size === 1) return only
+    return asked.has(undefined) ? undefined : 'decide'
+  }
+  return typeof args.kind === 'string' ? INTENT_OF_KIND[args.kind] : undefined
+}
+
+/**
+ * How long a hook's NEW work (0.47.1: the question hook's pairing) may wait for a lock: what its 3-second deadline
+ * (HOOK_DEADLINE_MS, counted from the process's start) leaves after `reserve`. The writes a hook made before 0.47.1
+ * (`posted`'s and `named`'s record, the question hook's questions file) wait as they did, until the deadline: a record
+ * lost to a busy lock is a lost wake, worse than a second card.
+ */
+export const hookLockWait = (io: Pick<Io, 'uptime'>, reserve: number) =>
+  Math.max(0, HOOK_DEADLINE_MS - reserve - io.uptime())
+
+/**
+ * The question hook's check for a model's card posted after its own (codex-question.ts's questionTwin, 0.47.1) waits at
+ * most TWIN_LOCK_MS for each of its two locks, and `posted` starts it only with TWIN_ROOM_MS of its deadline left: both
+ * waits and a second's margin. Less left, it's skipped, and both cards stay.
+ */
+export const TWIN_LOCK_MS = 500
+export const TWIN_ROOM_MS = 2 * TWIN_LOCK_MS + 1000
+
+/** The most questions a card asks (the server's MAX_QUESTIONS), and the most options a question's record keeps. */
+const MAX_QUESTIONS = 4
+const OPTIONS_KEPT = 12
+
+/**
+ * An option's label as the question hook compares it: NFC, a trailing "(Recommended)" gone, lower case, punctuation a
+ * space (so "Node 1.8" and "Node 18" differ), combining marks kept, spaces collapsed.
+ */
+export const normalLabel = (label: string) =>
+  label
+    .normalize('NFC')
+    .replace(/\(\s*recommended\s*\)\s*$/i, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+/**
+ * Labels that say nothing of what's asked (normalLabel's): a yes or a no fits every yes-or-no question, an "A" or a "2"
+ * or an "option 2" every lettered or numbered one. They never make two questions the same.
+ */
+const GENERIC = new Set([
+  'yes',
+  'no',
+  'ok',
+  'okay',
+  'sure',
+  'cancel',
+  'skip',
+  'other',
+  'none',
+  'none of the above',
+  'none of these',
+  'something else',
+  'not sure',
+  'unsure',
+  'i m not sure',
+  'don t know',
+  'not now',
+  'not yet',
+  'later',
+  'maybe',
+  'continue',
+  'go ahead',
+  'proceed',
+  'stop',
+  'abort',
+  'done',
+  'approve',
+  'deny',
+  'accept',
+  'reject',
+  'allow',
+  'true',
+  'false',
+  'first',
+  'second',
+  'third',
+  'left',
+  'right',
+  'top',
+  'bottom',
+  'both',
+  'neither',
+  'all',
+])
+
+/**
+ * Whether a normalised label is generic: in GENERIC (with ordinals and positions), a single letter, a number, or one
+ * of those after "option", "plan", "approach", "choice", "variant", "path" or "alternative" ("Plan A", "Option 2").
+ */
+export const genericLabel = (normal: string) =>
+  normal === '' ||
+  GENERIC.has(normal) ||
+  /^(?:(?:option|plan|approach|choice|variant|path|alternative) )?(?:\p{L}\p{M}*|\p{N}+)$/u.test(
+    normal,
+  )
+
+/**
+ * A question's options as the question hook compares them (0.47.1): each label normalised (normalLabel), the generic
+ * ones left out (genericLabel), each kept as the first 16 hex characters of its SHA-256 (to compare, not to hide: a short
+ * label can be guessed from it).
+ */
+export function labelKeys(labels: readonly string[]): string[] {
+  const keys = labels
+    .map(normalLabel)
+    .filter((normal) => !genericLabel(normal))
+    .map((normal) => createHash('sha256').update(normal).digest('hex').slice(0, 16))
+  return [...new Set(keys)].slice(0, OPTIONS_KEPT)
+}
+
+/** A question's options' labels (post_request's `options`, each `{ label }`), as hashes (labelKeys). */
+const keysIn = (value: unknown): string[] =>
+  labelKeys(
+    (Array.isArray(value) ? value : [])
+      .map((option) => (isObject(option) ? text(option.label, 400) : undefined))
+      .filter((label): label is string => label !== undefined),
+  )
 
 /** How long a turn's record, and a thread untouched, are kept. */
 const KEEP_TURN_MS = 24 * 60 * 60_000
@@ -336,23 +508,29 @@ async function change(
   io: Pick<Io, 'env' | 'home' | 'now' | 'sleep'>,
   app: AppId,
   edit: (state: ThreadState) => void,
+  waitMs?: number,
 ): Promise<ThreadState> {
   const path = statePath(io, app)
-  return withLock(path, io, async () => {
-    const state = await load(io, app)
-    edit(state)
-    const now = io.now()
-    for (const [id, turn] of Object.entries(state.turns))
-      if (!(now - turn.at < KEEP_TURN_MS)) delete state.turns[id]
-    for (const [id, thread] of Object.entries(state.threads))
-      if (
-        !(now - Math.max(thread.at, thread.liveAt ?? 0) < KEEP_THREAD_MS) ||
-        !listenable(thread, now)
-      )
-        delete state.threads[id]
-    await writeWhole(path, `${JSON.stringify(state, null, 2)}\n`, { secret: true })
-    return state
-  })
+  return withLock(
+    path,
+    io,
+    async () => {
+      const state = await load(io, app)
+      edit(state)
+      const now = io.now()
+      for (const [id, turn] of Object.entries(state.turns))
+        if (!(now - turn.at < KEEP_TURN_MS)) delete state.turns[id]
+      for (const [id, thread] of Object.entries(state.threads))
+        if (
+          !(now - Math.max(thread.at, thread.liveAt ?? 0) < KEEP_THREAD_MS) ||
+          !listenable(thread, now)
+        )
+          delete state.threads[id]
+      await writeWhole(path, `${JSON.stringify(state, null, 2)}\n`, { secret: true })
+      return state
+    },
+    waitMs,
+  )
 }
 
 /** A tool's answer as Codex hands it to PostToolUse (a CallToolResult): its JSON object, or null. */
@@ -412,7 +590,15 @@ function withName(thread: Thread, name: string | undefined): Thread {
  * (whoami, list_pending, get_request; Codex's `named` hook): the name and folder only, never the turn's or a card.
  * Prints nothing (Codex ignores it anyway); never fails.
  */
-export async function posted(io: Io, options: { origin: string; app: AppId }): Promise<number> {
+export async function posted(
+  io: Io,
+  options: {
+    origin: string
+    app: AppId
+    /** Codex's question hook's check for a card posted after its own (0.47.1). */
+    twin?: (io: Io, at: { origin: string; thread: string; turn: string }) => Promise<void>
+  },
+): Promise<number> {
   const { app } = options
   try {
     const input = JSON.parse(await io.readStdin(1000)) as Json
@@ -432,73 +618,136 @@ export async function posted(io: Io, options: { origin: string; app: AppId }): P
     const now = io.now()
     const pane = await herdrTarget(io)
     let renamed = null as string | null
-    await change(io, app, (state) => {
-      renamed = newName(state.threads[thread], nameOf(args))
-      if (turn && call !== 'cancel_request') {
-        const record = state.turns[turn] ?? { at: now, cards: [] }
-        record.cards = [...record.cards, wordsIn(args)].slice(-10)
-        // What the turn asked on a card of its own (0.46.0), for Codex's question hook.
-        if (call === 'post_request') {
-          const name = nameOf(args)
-          const titles = [
-            text(args.title, 400),
-            ...(Array.isArray(args.questions) ? args.questions : []).map((question) =>
-              isObject(question) ? text(question.title, 400) : undefined,
-            ),
-          ].filter((title): title is string => title !== undefined)
-          record.posts = [
-            ...(Array.isArray(record.posts) ? record.posts : []),
-            { ...(requestId ? { requestId } : {}), ...(name ? { name } : {}), titles },
-          ].slice(-10)
+    await change(
+      io,
+      app,
+      (state) => {
+        renamed = newName(state.threads[thread], nameOf(args))
+        if (turn && call !== 'cancel_request') {
+          const record = state.turns[turn] ?? { at: now, cards: [] }
+          record.cards = [...record.cards, wordsIn(args)].slice(-10)
+          // What the turn asked on a card of its own (0.46.0), for Codex's question hook.
+          if (call === 'post_request') {
+            const name = nameOf(args)
+            // Its title, then (a grouped card) each question's title, and each question's options' labels beside it.
+            const asked = (Array.isArray(args.questions) ? args.questions : [])
+              .flatMap((question) => {
+                const title = isObject(question) ? text(question.title, 400) : undefined
+                return isObject(question) && title
+                  ? [{ title, keys: keysIn(question.options) }]
+                  : []
+              })
+              .slice(0, MAX_QUESTIONS)
+            const own = text(args.title, 400)
+            const titles = [...(own ? [own] : []), ...asked.map((question) => question.title)]
+            // Its options as label hashes (0.47.1): compared, not kept again as words.
+            const labels = asked.length
+              ? asked.map((question) => question.keys)
+              : [keysIn(args.options)]
+            const kind = asked.length ? 'group' : text(args.kind, 40)
+            const intent = intentOfCall(args)
+            record.posts = [
+              ...(Array.isArray(record.posts) ? record.posts : []),
+              {
+                ...(requestId ? { requestId } : {}),
+                ...(name ? { name } : {}),
+                titles,
+                // 0.47.1: what pairs it with a question in Codex's question box whatever its words.
+                ...(askedIn(args) ? { askedFirst: true } : {}),
+                at: now,
+                ...(kind ? { kind } : {}),
+                ...(intent ? { intent: intent.slice(0, 40) } : {}),
+                labels,
+              },
+            ].slice(-10)
+          }
+          record.at = now
+          state.turns[turn] = record
         }
-        record.at = now
-        state.turns[turn] = record
-      }
-      const waiting = withName(
-        state.threads[thread] ?? { origin: options.origin, cards: {}, at: now },
-        nameOf(args),
-      )
-      // A question handed to it (D21) is the asker's card: the helper never waits on it.
-      if (requestId && !HELPER_CALLS.has(call)) {
-        const reopen = isObject(args.reopen) ? args.reopen : null
-        if (call === 'cancel_request') delete waiting.cards[requestId]
-        // A reply that leaves it the agent's turn (an answer to their message) isn't waiting on them.
-        else if (call !== 'reply_in_thread' || reopen || output?.turn === 'you') {
-          const before = waiting.cards[requestId]
-          const name = nameOf(args) ?? before?.name
-          const title = text(args.title, 400) ?? text(reopen?.title, 400) ?? before?.title
-          // How pressing it is (0.17.0): as posted, or as an update changed it.
-          const urgency = isUrgency(args.urgency) ? args.urgency : before?.urgency
-          const blocking = typeof args.blocking === 'boolean' ? args.blocking : before?.blocking
-          const askedFirst = call === 'post_request' ? askedIn(args) : before?.askedFirst
-          const answer = call === 'post_answer' || before?.kind === 'answer'
-          waiting.cards[requestId] = {
-            ...(name ? { name } : {}),
-            ...(title ? { title } : {}),
-            at: now,
-            ...(urgency ? { urgency } : {}),
-            ...(blocking ? { blocking } : {}),
-            ...(askedFirst ? { askedFirst } : {}),
-            ...(answer ? { kind: 'answer' as const } : {}),
+        const waiting = withName(
+          state.threads[thread] ?? { origin: options.origin, cards: {}, at: now },
+          nameOf(args),
+        )
+        // A question handed to it (D21) is the asker's card: the helper never waits on it.
+        if (requestId && !HELPER_CALLS.has(call)) {
+          const reopen = isObject(args.reopen) ? args.reopen : null
+          if (call === 'cancel_request') delete waiting.cards[requestId]
+          // A reply that leaves it the agent's turn (an answer to their message) isn't waiting on them.
+          else if (call !== 'reply_in_thread' || reopen || output?.turn === 'you') {
+            const before = waiting.cards[requestId]
+            const name = nameOf(args) ?? before?.name
+            const title = text(args.title, 400) ?? text(reopen?.title, 400) ?? before?.title
+            // How pressing it is (0.17.0): as posted, or as an update changed it.
+            const urgency = isUrgency(args.urgency) ? args.urgency : before?.urgency
+            const blocking = typeof args.blocking === 'boolean' ? args.blocking : before?.blocking
+            const askedFirst = call === 'post_request' ? askedIn(args) : before?.askedFirst
+            const answer = call === 'post_answer' || before?.kind === 'answer'
+            waiting.cards[requestId] = {
+              ...(name ? { name } : {}),
+              ...(title ? { title } : {}),
+              at: now,
+              ...(urgency ? { urgency } : {}),
+              ...(blocking ? { blocking } : {}),
+              ...(askedFirst ? { askedFirst } : {}),
+              ...(answer ? { kind: 'answer' as const } : {}),
+            }
           }
         }
-      }
-      if (cwd) waiting.cwd = cwd
-      if (pane) waiting.herdr = pane.pane
-      // An answer of its own (0.36.0): its next message reads the thread's answers, within a day.
-      if (call === 'post_answer' && requestId) waiting.answeredAt = now
-      waiting.origin = options.origin
-      waiting.at = now
-      state.threads[thread] = waiting
-    })
+        if (cwd) waiting.cwd = cwd
+        if (pane) waiting.herdr = pane.pane
+        // An answer of its own (0.36.0): its next message reads the thread's answers, within a day.
+        if (call === 'post_answer' && requestId) waiting.answeredAt = now
+        waiting.origin = options.origin
+        waiting.at = now
+        state.threads[thread] = waiting
+      },
+      // As 0.47.0 waited: until the hook's own deadline. A lost record is a lost wake.
+    )
     // The pane's badges, in the background: Codex waits for this hook, and nothing here waits on Herdr.
     if (pane) io.background(reportCommand(app, { session: thread, at: now }))
     if (renamed) await liveByName(io, options, thread, renamed, cwd, now)
     if (app === 'codex') await keepListening(io, options.origin, thread)
+    // 0.47.1: the model's own card for a question the question hook already put on a card (codex-question.ts's
+    // questionTwin): the hook's goes. Given by main.ts, so this file needn't import the question hook's.
+    // Only with TWIN_ROOM_MS of the hook's deadline left: skipped, both cards stay.
+    if (
+      app === 'codex' &&
+      options.twin &&
+      call === 'post_request' &&
+      turn &&
+      requestId &&
+      askedIn(args) &&
+      HOOK_DEADLINE_MS - io.uptime() >= TWIN_ROOM_MS
+    )
+      await options.twin(io, { origin: options.origin, thread, turn }).catch(() => {})
     return 0
   } catch {
     return 0
   }
+}
+
+/**
+ * Pairs a question call with this turn's own cards (0.47.1, codex-question.ts): `pick` reads the turn's posts under the
+ * lock and marks the ones it pairs (`paired`), so two calls never take the same card. Null when the turn has no posts.
+ */
+export async function pairTurnPosts<T>(
+  io: Pick<Io, 'env' | 'home' | 'now' | 'sleep'>,
+  turn: string,
+  pick: (posts: TurnPost[]) => T,
+  options: { waitMs?: number } = {},
+): Promise<T | null> {
+  let result: T | null = null
+  await change(
+    io,
+    'codex',
+    (state) => {
+      const record = state.turns[turn]
+      if (!record || !Array.isArray(record.posts)) return
+      result = pick(record.posts.filter((post) => isObject(post) && Array.isArray(post.titles)))
+    },
+    options.waitMs,
+  )
+  return result
 }
 
 /**
@@ -526,18 +775,23 @@ async function named(
   const now = io.now()
   const pane = await herdrTarget(io)
   let renamed = null as string | null
-  await change(io, app, (state) => {
-    renamed = newName(state.threads[thread], name)
-    const known = withName(
-      state.threads[thread] ?? { origin: options.origin, cards: {}, at: now },
-      name,
-    )
-    if (cwd) known.cwd = cwd
-    if (pane) known.herdr = pane.pane
-    known.origin = options.origin
-    known.at = now
-    state.threads[thread] = known
-  })
+  await change(
+    io,
+    app,
+    (state) => {
+      renamed = newName(state.threads[thread], name)
+      const known = withName(
+        state.threads[thread] ?? { origin: options.origin, cards: {}, at: now },
+        name,
+      )
+      if (cwd) known.cwd = cwd
+      if (pane) known.herdr = pane.pane
+      known.origin = options.origin
+      known.at = now
+      state.threads[thread] = known
+    },
+    // As 0.47.0 waited: until the hook's own deadline. A lost name is a handed question that can't wake the thread.
+  )
   if (pane) io.background(reportCommand(app, { session: thread, at: now }))
   if (renamed) await liveByName(io, options, thread, renamed, cwd, now)
   if (app === 'codex') await keepListening(io, options.origin, thread)

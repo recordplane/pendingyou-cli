@@ -5,7 +5,7 @@ import { HOOK_DEADLINE_MS, refreshInBackground, SignInNeeded, Unavailable } from
 import { antigravityHook, isAgyHook } from './apps/antigravity-hooks.ts'
 import { setAnswerWait } from './apps/codex.ts'
 import { heardHook } from './apps/codex-midturn.ts'
-import { questionDone, questionHook, questionWorker } from './apps/codex-question.ts'
+import { questionDone, questionHook, questionTwin, questionWorker } from './apps/codex-question.ts'
 import { listen, listenHanded, posted } from './apps/codex-wake.ts'
 import { DEFAULT_APP } from './apps/ids.ts'
 import { appModule } from './apps/registry.ts'
@@ -65,7 +65,12 @@ async function run(io: Io, command: Command, hook: HookRun = { fallback: '' }): 
     // Codex's two PostToolUse hooks: the card tools', and (0.42.0) whoami, list_pending and get_request's.
     case 'posted':
     case 'named':
-      return posted(io, { origin: command.origin, app: command.app ?? DEFAULT_APP })
+      return posted(io, {
+        origin: command.origin,
+        app: command.app ?? DEFAULT_APP,
+        // 0.47.1: the model's own card for a question the question hook already put on a card.
+        twin: questionTwin,
+      })
     // Codex's PostToolUse on every call (0.43.3) where the permission hooks aren't installed: told mid-task.
     case 'heard':
       return heardHook(io)
